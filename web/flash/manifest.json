@@ -1,0 +1,27 @@
+{
+    "app":  "MX Player",
+    "version":  "1.2.1",
+    "built":  "2026-11-29 01:40",
+    "files":  [
+                  {
+                      "name":  "bootloader.bin",
+                      "size":  15104,
+                      "md5":  "75adf936bfc0b029ab5fdc6abde165cb"
+                  },
+                  {
+                      "name":  "partitions.bin",
+                      "size":  3072,
+                      "md5":  "7559249c3ff7ce365c71e273cb4d0193"
+                  },
+                  {
+                      "name":  "otadata.bin",
+                      "size":  8192,
+                      "md5":  "84d04c9d6cc8ef35bf825d51a5277699"
+                  },
+                  {
+                      "name":  "firmware.bin",
+                      "size":  733104,
+                      "md5":  "3da4485e1289cd2db8410635f9e92023"
+                  }
+              ]
+}

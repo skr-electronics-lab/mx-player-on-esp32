@@ -1,0 +1,46 @@
+# PlatformIO
+.pio/
+.pioenvs/
+.piolibdeps/
+build/
+sdkconfig
+sdkconfig.old
+managed_components/
+dependencies.lock
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local test captures and downloads
+web/test.mp4
+web/dl*/
+*.log
+
+# Local media and exports
+*.avi
+*.mp4
+*.zip
+*.srt
+
+# Editors and tooling
+.vscode/
+.idea/
+*.code-workspace
+compile_commands.json
+.clangd/
+
+# Archives and temporary files
+*.bak
+*.tmp
+*.orig
+
+# GitHub Pages staging
+_site/
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini

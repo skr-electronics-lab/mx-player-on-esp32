@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MX Player on ESP32</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b0b0c'/%3E%3Ctext x='16' y='22' font-family='Arial,sans-serif' font-size='14' font-weight='700' fill='%233b82f6' text-anchor='middle'%3EMX%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="styles.css">
+<script src="coi-serviceworker.min.js"></script>
+</head>
+<body>
+
+<div class="app">
+
+  <header class="top">
+    <div class="brand">
+      <span class="brand-name"><b>MX</b> Player</span>
+      <span class="brand-platform">ESP32</span>
+    </div>
+
+    <div class="top-right">
+      <span class="pill" id="connPill">No device</span>
+      <input type="file" id="fileInput" accept="video/*,.mkv,.avi,.mov,.mp4,.webm" multiple>
+    </div>
+  </header>
+
+  <main class="main">
+
+    <!-- centre: preview + queue -->
+    <section class="stage">
+
+      <div class="panel preview" id="previewPanel">
+        <div class="preview-head">
+          <span class="preview-title" id="previewTitle">Preview</span>
+          <span class="preview-spec" id="previewSpec">320 × 240 · 15 fps</span>
+        </div>
+        <div class="screen" id="screen">
+          <canvas id="previewCanvas" width="320" height="240"></canvas>
+          <div class="screen-empty" id="screenEmpty" role="button" tabindex="0"
+               aria-label="Choose a video to convert">
+            <strong>Drop a video to start</strong>
+            <span>MKV, MP4, MOV, AVI or WebM</span>
+            <em>Choose video</em>
+          </div>
+          <div class="screen-progress" id="screenProgress" hidden>
+            <div class="screen-progress-inner"><i id="screenProgressFill"></i></div>
+            <span id="screenProgressPct">0%</span>
+          </div>
+        </div>
+
+        <div class="transport">
+          <button class="icon-btn" id="btnPlay" disabled title="Play / pause (Space)" aria-label="Play or pause the preview">
+            <svg viewBox="0 0 24 24" id="playIcon"><path d="M8 5v14l11-7z"/></svg>
+          </button>
+
+          <button class="icon-btn" id="btnMute" title="Mute preview" aria-label="Mute the preview">
+            <svg viewBox="0 0 24 24"><path d="M4 9.5h3.2L12 5.5v13L7.2 14.5H4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18 6a8.5 8.5 0 0 1 0 12" style="fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round"/></svg>
+          </button>
+
+          <span class="t" id="timeNow">0:00</span>
+
+          <div class="timeline" id="timeline">
+            <div class="tl-track"></div>
+            <div class="tl-range" id="tlRange"></div>
+            <div class="tl-play" id="tlPlay"></div>
+            <div class="tl-handle in" id="hIn" title="Trim start"></div>
+            <div class="tl-handle out" id="hOut" title="Trim end"></div>
+          </div>
+
+          <span class="t" id="timeTotal">0:00</span>
+          <span class="t left" id="timeLeft">-0:00</span>
+
+          <div class="trim-chip" id="trimChip" hidden>
+            <span id="trimText">full</span>
+            <button id="btnTrimReset" title="Reset trim" aria-label="Reset the trim range">
+              <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="clipbar">
+          <span class="clipbar-label">Trim</span>
+          <label class="mini"><span>In</span><input id="trimIn" inputmode="numeric" placeholder="0:00" spellcheck="false"></label>
+          <label class="mini"><span>Out</span><input id="trimOut" inputmode="numeric" placeholder="0:00" spellcheck="false"></label>
+          <span class="clipbar-len" id="trimLen">—</span>
+        </div>
+      </div>
+
+      <div class="panel queue">
+        <div class="panel-head">
+          <h2>Queue</h2>
+          <span class="count" id="queueCount">empty</span>
+          <div class="spacer"></div>
+          <button class="btn" id="btnAdd">
+            <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+            Add videos
+          </button>
+          <button class="btn btn-quiet" id="btnClear">Clear</button>
+        </div>
+
+        <div class="rows" id="rows"></div>
+
+        <div class="qfoot" id="qfoot" hidden>
+          <label class="zipfield">
+            <span>Export</span>
+            <span class="zipbox"><input id="zipName" value="mxplayer" spellcheck="false" autocomplete="off"><em>.zip</em></span>
+          </label>
+          <span class="qfoot-total" id="qfootTotal">0 MB</span>
+          <button class="btn btn-primary" id="btnSaveOne" hidden>Save AVI</button>
+          <button class="btn" id="btnSend" disabled>
+            Send to card
+          </button>
+          <button class="btn btn-primary" id="btnZip" disabled>
+            <svg viewBox="0 0 24 24"><path d="M12 3v12m0 0l-4-4m4 4l4-4"/><path d="M5 19h14"/></svg>
+            Download ZIP
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- left rail: output controls -->
+    <aside class="rail panel left">
+      <div class="rail-body">
+        <h2>Output</h2>
+
+        <div class="group">
+          <span class="glabel">Frame rate</span>
+          <div class="seg" data-field="fps">
+            <button data-value="12">12</button>
+            <button data-value="15" class="is-on">15</button>
+            <button data-value="20">20</button>
+            <button data-value="24">24</button>
+            <button data-value="30" title="30 fps may drop frames at the card's 4 MHz bus">30</button>
+          </div>
+        </div>
+
+        <div class="group">
+          <span class="glabel">Quality</span>
+          <div class="seg" data-field="q">
+            <button data-value="4">Crisp</button>
+            <button data-value="6" class="is-on">Balanced</button>
+            <button data-value="8">Compact</button>
+          </div>
+        </div>
+
+        <div class="group">
+          <span class="glabel">Audio</span>
+          <div class="seg" data-field="audio">
+            <button data-value="1" class="is-on">22050 mono</button>
+            <button data-value="0">Mute</button>
+          </div>
+        </div>
+
+        <div class="group">
+          <div class="grow"><span class="glabel">Gain</span><output id="gainOut">+6 dB</output></div>
+          <input type="range" id="gain" min="-12" max="18" step="1" value="6">
+        </div>
+
+        <div class="budget only-clip">
+          <div class="budget-head">
+            <span>Frame budget</span>
+            <span class="budget-value"><b id="budgetNow">7 KB</b><em>/ 96 KB</em></span>
+          </div>
+          <div class="meter small"><i id="budgetFill" style="width:7%"></i></div>
+          <div class="budget-foot">
+            <span id="perMin">8.7 MB per minute</span>
+            <span id="budgetNote">15 fps</span>
+          </div>
+        </div>
+
+        <button class="btn btn-primary wide" id="btnConvert" disabled>
+          <span id="convertLabel">Convert</span>
+        </button>
+        <button class="btn btn-stop wide" id="btnStop" hidden>Stop rendering</button>
+
+        <div class="overall" id="overall" hidden>
+          <div class="overall-row"><span id="overallText">Converting</span><span id="overallPct">0%</span></div>
+          <div class="meter"><i id="overallFill"></i></div>
+        </div>
+
+        <div class="rail-sec only-clip">
+          <div class="rail-sec-head"><span>Batch</span><span class="rail-note" id="statClips">0 clips</span></div>
+          <div class="stats">
+            <div><span>Duration</span><b id="statDur">0:00</b></div>
+            <div><span>Frames</span><b id="statFrames">0</b></div>
+            <div><span>Source</span><b id="statSrc">0 MB</b></div>
+            <div><span>Output</span><b id="statSize">0 MB</b></div>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- right rail: device + card -->
+    <aside class="rail panel right">
+      <div class="rail-body dev-body">
+        <div class="dev-head">
+          <h2>Device</h2>
+          <span class="env" id="devEnv">Checking serial…</span>
+        </div>
+
+        <div class="dev-grid" id="devGrid" hidden>
+          <div><span>Port</span><b id="devPort">—</b></div>
+          <div><span>Chip</span><b id="devChip">—</b></div>
+          <div><span>Flash</span><b id="devSize">—</b></div>
+        </div>
+
+        <div class="rail-sec">
+          <div class="rail-sec-head"><span>Firmware</span><span class="rail-note" id="fwNote">—</span></div>
+        </div>
+
+        <div class="flashbar" id="flashBar" hidden>
+          <div class="meter"><i id="flashFill"></i></div>
+          <span id="flashPct">0%</span>
+        </div>
+
+        <div class="dev-actions">
+          <button class="btn" id="btnFlash">
+            <svg viewBox="0 0 24 24"><path d="M13 2L4 14h7l-1 8 9-12h-7z"/></svg>
+            Flash firmware
+          </button>
+        </div>
+
+        <div class="log" id="logBox">
+          <div class="log-head" id="logHead" role="button" tabindex="0" aria-expanded="false">
+            <span class="log-title">Activity</span>
+            <span class="log-latest" id="logLatest">Ready</span>
+            <button class="log-clear" id="btnLogClear" type="button">Clear</button>
+            <svg class="log-chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
+          </div>
+          <div class="devlog" id="devLog"><span class="dim">No activity yet.</span></div>
+        </div>
+
+        <div class="rail-sec">
+          <div class="rail-sec-head"><span>Card</span><span class="rail-note" id="cardState">Not connected</span></div>
+          <div class="card-rows" id="cardRows" hidden>
+            <div><span>Capacity</span><b id="cardSize">—</b></div>
+            <div><span>Free</span><b id="cardFree">—</b></div>
+          </div>
+          <div class="card-actions">
+            <button class="btn" id="btnConnect">Connect board</button>
+            <button class="btn" id="btnRefresh" hidden disabled>Refresh</button>
+          </div>
+          <div class="devlist" id="devList" hidden></div>
+          <div class="flashbar" id="upBar" hidden>
+            <div class="meter"><i id="upFill"></i></div>
+            <span id="upPct">0%</span>
+          </div>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <footer class="status">
+    <span class="dot" id="statusDot"></span>
+    <span id="statusText">Ready</span>
+    <span class="status-right" id="statusRight">MX Player 1.2.1</span>
+  </footer>
+
+  <div class="dropveil" id="dropVeil">
+    <div><svg viewBox="0 0 24 24"><path d="M12 16V4m0 0L7 9m5-5l5 5"/><path d="M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg><strong>Drop to add</strong><span>MKV, MP4, MOV, AVI, WebM</span></div>
+  </div>
+</div>
+
+<script src="vendor/ffmpeg/ffmpeg.min.js"></script>
+<script src="vendor/esptool/crypto-js.min.js"></script>
+<script type="module" src="app.js"></script>
+<script>
+// Classic script, so it still runs when the module is blocked.
+window.addEventListener("load", function () {
+  function banner(text, detail) {
+    var el = document.createElement("div");
+    el.className = "fallback";
+    el.innerHTML =
+      "<div class=\"fallback-card\">" +
+      "<div class=\"fallback-title\">" + text + "</div>" +
+      "<p>" + detail + "</p>" +
+      "<code>cd web<br>.\\start.ps1</code>" +
+      "<p class=\"fallback-foot\">Then open http://127.0.0.1:8100</p>" +
+      "</div>";
+    document.body.appendChild(el);
+  }
+  if (location.protocol === "file:") {
+    banner("Opened from disk", "The browser blocks this page when it is loaded as a file. Run the launcher and use the local address.");
+  } else {
+    setTimeout(function () {
+      if (!window.__rd) banner("Script failed to load", "The app module did not run. Reload with Ctrl+Shift+R, and check the browser console.");
+    }, 3000);
+  }
+});
+</script>
+</body>
+</html>

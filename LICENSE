@@ -1,0 +1,31 @@
+Creative Commons Attribution-NonCommercial-NoDerivatives 4.0 International (CC BY-NC-ND 4.0)
+
+Copyright (c) 2026 SK Raihan (SKR Electronics Lab)
+Website: https://skrelectronicslab.com
+YouTube: https://youtube.com/@skr_electronics_lab
+Twitter/X: https://twitter.com/skrelectronics
+
+Project: MX Player on ESP32 - Pocket Movie Player
+Repository: https://github.com/skr-electronics-lab/esp32-pocket-movie-player
+
+========================================================================
+TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+========================================================================
+
+You are free to:
+- Share: Copy and redistribute the material in any medium or format for personal, educational, and non-commercial maker projects.
+- Build: Assemble hardware, flash firmware, print enclosures, and operate physical units for personal non-commercial use.
+
+Under the following terms:
+
+1. Attribution: You must give appropriate credit to SK Raihan (SKR Electronics Lab), provide a link to the original project repository, and preserve all copyright notices.
+
+2. NonCommercial: You may not use this material, source code, firmware binary, circuit schematics, or enclosure models for commercial purposes, manufacturing for commercial sale, or monetization without prior explicit written authorization.
+
+3. NoDerivatives: If you remix, transform, or build upon the material, you may NOT distribute the modified material claiming it as your own design or project. Rebranding or claiming ownership of this work is strictly prohibited.
+
+4. No Additional Restrictions: You may not apply legal terms or technological measures that legally restrict others from doing anything this license permits.
+
+THE SOFTWARE, FIRMWARE, AND HARDWARE DESIGNS ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHOR OR COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY.
+
+MX Player is a trademark of its respective owner. This project is not affiliated with, endorsed by, or sponsored by MX Player. The interface is inspired by the MX Player dark theme.

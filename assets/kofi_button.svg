@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 220 44" width="220" height="44" role="img" aria-label="Support on Ko-fi">
+  <rect x="0.5" y="0.5" width="219" height="43" rx="8" fill="#1b1b1e" stroke="#2e2e33"/>
+  <rect x="10" y="9" width="26" height="26" rx="6" fill="#ff5e5b"/>
+  <path d="M16.5 15.5h9v6.2a4.5 4.5 0 0 1-9 0z" fill="#ffffff"/>
+  <path d="M25.5 17h2.6a2.9 2.9 0 0 1 0 5.8h-2.6" fill="none" stroke="#ffffff" stroke-width="1.6" stroke-linecap="round"/>
+  <path d="M19 13.4c0.6-0.8 0.6-1.6 0-2.4M22.6 13.4c0.6-0.8 0.6-1.6 0-2.4" fill="none" stroke="#ffffff" stroke-width="1.2" stroke-linecap="round"/>
+  <text x="46" y="20" font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="600" fill="#ededf0">Support on Ko-fi</text>
+  <text x="46" y="33" font-family="Segoe UI, Arial, sans-serif" font-size="10" font-weight="400" fill="#9a9aa2">skrelectronicslab</text>
+</svg>

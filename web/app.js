@@ -1,0 +1,2006 @@
+// MX Player on ESP32 — web converter, single page.
+// ffmpeg.wasm converts, esptool-js flashes, zip.js packs the batch.
+
+import { ESPLoader, Transport } from './vendor/esptool/esptool.bundle.js';
+import { makeZip, crc32 } from './zip.js';
+
+const $ = (id) => document.getElementById(id);
+const STOPPED = Symbol('stopped');
+
+const state = {
+  jobs: [],
+  sel: null,
+  fps: 15,
+  q: 6,
+  audio: true,
+  gain: 6,
+  busy: false,
+  cancel: false,
+  phase: '',
+  zipping: false,
+  ffmpeg: null,
+  engine: 'idle',
+  fwReady: false,
+  activeJob: null,
+  dragging: null,
+  devFiles: [],
+  uploading: false,
+  fwOk: false,
+};
+
+// ---------------------------------------------------------------- helpers
+const kbFor = (q) => ({ 4: 11, 6: 7, 8: 5 }[q] || 7);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+const fmtBytes = (b) => {
+  if (!b) return '0 MB';
+  if (b >= 1073741824) return (b / 1073741824).toFixed(2) + ' GB';
+  if (b >= 1048576) return (b / 1048576).toFixed(1) + ' MB';
+  return Math.round(b / 1024) + ' KB';
+};
+
+const fmtTime = (s) => {
+  if (!s || !isFinite(s)) return '0:00';
+  const m = Math.floor(s / 60);
+  const sec = Math.floor(s % 60);
+  return m + ':' + String(sec).padStart(2, '0');
+};
+
+const sanitize = (s) =>
+  (s || '').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').replace(/^[. ]+|[. ]+$/g, '').slice(0, 120);
+
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+function verAtLeast(a, b) {
+  const pa = String(a).split('.').map(Number);
+  const pb = String(b).split('.').map(Number);
+  for (let i = 0; i < 3; i++) {
+    const x = pa[i] || 0;
+    const y = pb[i] || 0;
+    if (x !== y) return x > y;
+  }
+  return true;
+}
+
+const aviName = (s) => {
+  const base = sanitize(String(s || '')).replace(/\.[^./\\]+$/, '').trim();
+  return (base || 'clip') + '.avi';
+};
+
+// "1:23", "1:02:03" or a plain number of seconds
+function parseTime(s) {
+  const t = String(s || '').trim();
+  if (!t) return NaN;
+  if (/^\d+(\.\d+)?$/.test(t)) return parseFloat(t);
+  const p = t.split(':').map(Number);
+  if (!p.length || p.some((v) => !isFinite(v))) return NaN;
+  return p.reduce((a, v) => a * 60 + v, 0);
+}
+
+let statusTimer = 0;
+function setStatus(text, kind = '') {
+  $('statusText').textContent = text;
+  $('statusDot').className = 'dot' + (kind === 'busy' ? ' busy' : kind === 'err' ? ' err' : '');
+  clearTimeout(statusTimer);
+  if (kind === 'busy') return;
+  statusTimer = setTimeout(() => { $('statusDot').className = 'dot'; }, 2500);
+}
+
+function triggerDownload(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  a.rel = 'noopener';
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+}
+
+// ---------------------------------------------------------------- video
+const video = document.createElement('video');
+video.muted = false;          // the preview plays sound; btnMute toggles it
+video.playsInline = true;
+video.preload = 'auto';
+
+const canvas = $('previewCanvas');
+const ctx = canvas.getContext('2d');
+
+function fitCanvas() {
+  const box = $('screen').getBoundingClientRect();
+  if (!box.width || !box.height) return;
+  const s = Math.min(box.width / 320, box.height / 240);
+  canvas.style.width = Math.round(320 * s) + 'px';
+  canvas.style.height = Math.round(240 * s) + 'px';
+}
+new ResizeObserver(fitCanvas).observe($('screen'));
+
+function drawPreview() {
+  const job = state.sel;
+  if (!job || !video.videoWidth) return;
+  const vw = video.videoWidth;
+  const vh = video.videoHeight;
+  const scale = Math.min(320 / vw, 240 / vh);
+  const dw = vw * scale;
+  const dh = vh * scale;
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, 320, 240);
+  ctx.drawImage(video, (320 - dw) / 2, (240 - dh) / 2, dw, dh);
+  canvas.dataset.on = '1';
+  $('screenEmpty').hidden = true;
+}
+
+function drawPoster() {
+  const job = state.sel;
+  if (job && job.thumb && !video.videoWidth) {
+    const img = new Image();
+    img.onload = () => {
+      ctx.fillStyle = '#000';
+      ctx.fillRect(0, 0, 320, 240);
+      const s = Math.min(320 / img.width, 240 / img.height);
+      ctx.drawImage(img, (320 - img.width * s) / 2, (240 - img.height * s) / 2, img.width * s, img.height * s);
+      canvas.dataset.on = '1';
+      $('screenEmpty').hidden = true;
+    };
+    img.src = job.thumb;
+  }
+}
+
+// ---------------------------------------------------------------- probe
+function probe(file) {
+  return new Promise((resolve) => {
+    const v = document.createElement('video');
+    v.preload = 'metadata';
+    v.muted = true;
+    let done = false;
+    let url = null;
+    const finish = (d) => {
+      if (done) return;
+      done = true;
+      if (url) setTimeout(() => URL.revokeObjectURL(url), 1000);
+      resolve(d);
+    };
+
+    v.onloadedmetadata = async () => {
+      const duration = v.duration || 0;
+      const w = v.videoWidth || 0;
+      const h = v.videoHeight || 0;
+      let thumb = null;
+      try {
+        v.currentTime = Math.min(1, duration / 2);
+        await Promise.race([
+          new Promise((r) => { v.onseeked = r; }),
+          new Promise((r) => setTimeout(r, 900)),
+        ]);
+        const c = document.createElement('canvas');
+        c.width = 112; c.height = 78;
+        const s = Math.max(112 / v.videoWidth, 78 / v.videoHeight);
+        c.getContext('2d').drawImage(v, (112 - v.videoWidth * s) / 2, (78 - v.videoHeight * s) / 2,
+          v.videoWidth * s, v.videoHeight * s);
+        thumb = c.toDataURL('image/jpeg', 0.74);
+      } catch (e) {}
+      finish({ duration, w, h, thumb });
+    };
+    v.onerror = () => finish({ duration: 0, w: 0, h: 0, thumb: null });
+    url = URL.createObjectURL(file);
+    v.src = url;
+    setTimeout(() => finish({ duration: 0, w: 0, h: 0, thumb: null }), 4000);
+  });
+}
+
+// ---------------------------------------------------------------- jobs
+// Direct conversion needs the whole source in the wasm heap + MEMFS. Above
+// this, the clip is played through the browser decoder and captured at
+// 320x240 for exactly the trimmed range, then encoded — no 15 GB allocation.
+const MAX_SRC_BYTES = 700 * 1024 * 1024;
+
+async function addFiles(list) {
+  const files = Array.from(list || []).filter((f) => f.size > 0);
+  const videos = files.filter((f) =>
+    /\.(mkv|mp4|mov|avi|webm|m4v|ts|mpg|mpeg|ogv)$/i.test(f.name) || /^video\//.test(f.type));
+  const use = videos.length ? videos : files;
+  if (!use.length) {
+    setStatus('Those files are not videos', 'err');
+    return;
+  }
+
+  const tooBigCount = use.filter((f) => f.size > MAX_SRC_BYTES).length;
+
+  for (const file of use) {
+    const big = file.size > MAX_SRC_BYTES;
+    const job = {
+      id: Math.random().toString(36).slice(2),
+      file,
+      url: URL.createObjectURL(file),
+      name: file.name,
+      outName: aviName(file.name),
+      size: file.size,
+      duration: 0, w: 0, h: 0, thumb: null,
+      inT: 0, outT: 0,
+      status: 'queued',
+      mode: big ? 'capture' : 'direct',
+      progress: 0, out: 0, frameKb: 0,
+      error: '',
+    };
+    state.jobs.push(job);
+    renderRow(job);
+
+    const meta = await probe(file);
+    job.duration = meta.duration;
+    job.w = meta.w;
+    job.h = meta.h;
+    job.thumb = meta.thumb;
+    if (!job.outT) job.outT = meta.duration;
+    job.out = estimate(job);
+    renderRow(job);
+    if (!state.sel) select(job);
+  }
+
+  sync();
+  setStatus(
+    tooBigCount
+      ? tooBigCount + ' clip(s) over 700 MB — will be captured in real time'
+      : use.length + ' video(s) added',
+    ''
+  );
+}
+
+function estimate(job) {
+  const dur = Math.max(0, (job.outT || job.duration) - job.inT);
+  if (!dur) return 0;
+  return dur * state.fps * kbFor(state.q) * 1024 + (state.audio ? dur * 22050 * 2 : 0);
+}
+
+// A setting change makes every finished clip stale: keep the queue honest
+// instead of zipping a file that no longer matches the controls.
+function invalidateJob(job) {
+  if (job.status !== 'done') return;
+  job.status = 'queued';
+  job.blob = null;
+  job.progress = 0;
+  job.frameKb = 0;
+  job.out = estimate(job);
+  renderRow(job);
+}
+
+function invalidateAll() {
+  state.jobs.forEach(invalidateJob);
+}
+
+function select(job) {
+  if (state.sel === job) return;
+  state.sel = job;
+  video.pause();
+  video.src = job.url;
+  video.load();
+  $('btnPlay').disabled = false;
+  $('screenEmpty').hidden = true;
+  canvas.dataset.on = '';
+  drawPoster();
+  renderAllRows();
+  sync();
+  setStatus('Loaded ' + job.name);
+}
+
+// ---------------------------------------------------------------- rows
+function renderRow(job) {
+  if (!job.el) {
+    const el = document.createElement('div');
+    el.className = 'row enter';
+    el.innerHTML =
+      '<div class="thumb-wrap"><div class="thumb"></div><span class="thumb-dur"></span></div>' +
+      '<div class="row-main">' +
+        '<input class="row-name" spellcheck="false" autocomplete="off" aria-label="Clip file name">' +
+        '<div class="row-meta"></div>' +
+        '<div class="meter"><i></i></div>' +
+      '</div>' +
+      '<div class="row-state"></div>' +
+      '<button class="row-dl" title="Download AVI" aria-label="Download this AVI" hidden><svg viewBox="0 0 24 24"><path d="M12 4v10m0 0l-4-4m4 4l4-4"/><path d="M5 19h14"/></svg></button>' +
+      '<button class="row-x" title="Remove" aria-label="Remove this clip"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>';
+
+    job.el = el;
+    job.thumbEl = el.querySelector('.thumb');
+    job.durEl = el.querySelector('.thumb-dur');
+    job.nameEl = el.querySelector('.row-name');
+    job.metaEl = el.querySelector('.row-meta');
+    job.fillEl = el.querySelector('.meter i');
+    job.stateEl = el.querySelector('.row-state');
+    job.dlEl = el.querySelector('.row-dl');
+
+    el.addEventListener('click', (e) => {
+      if (e.target.closest('.row-x') || e.target.closest('.row-dl') || e.target === job.nameEl) return;
+      select(job);
+    });
+    el.querySelector('.row-dl').addEventListener('click', (e) => {
+      e.stopPropagation();
+      downloadJob(job);
+    });
+    job.nameEl.addEventListener('focus', () => select(job));
+    job.nameEl.addEventListener('input', () => {
+      job.outName = job.nameEl.value;
+    });
+    job.nameEl.addEventListener('change', () => {
+      job.outName = aviName(job.nameEl.value);
+      job.nameEl.value = job.outName;
+      sync();
+    });
+    el.querySelector('.row-x').addEventListener('click', (e) => {
+      e.stopPropagation();
+      removeJob(job);
+    });
+    $('rows').append(el);
+  }
+
+  if (job.thumb && job._thumbSrc !== job.thumb) {
+    job._thumbSrc = job.thumb;
+    job.thumbEl.innerHTML = '<img alt="">';
+    job.thumbEl.querySelector('img').src = job.thumb;
+  } else if (!job.thumb && !job.thumbEl.innerHTML.trim()) {
+    job.thumbEl.innerHTML = '<svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>';
+  }
+
+  if (document.activeElement !== job.nameEl) job.nameEl.value = job.outName;
+
+  const dur = Math.max(0, (job.outT || job.duration) - job.inT);
+  if (job.durEl) job.durEl.textContent = job.duration ? fmtTime(job.duration) : '';
+  const frame = job.frameKb ? ' · ' + job.frameKb.toFixed(1) + ' KB/frame' : '';
+  let extra = '';
+  if (job.mode === 'capture' && (job.status === 'queued' || job.status === 'working')) {
+    extra = ' · <span class="row-cap">real-time capture</span>';
+  } else if (job.status === 'error' && job.error) {
+    extra = ' · <span class="row-err">' + esc(job.error) + '</span>';
+  }
+  job.metaEl.innerHTML =
+    fmtTime(dur) + ' of ' + fmtTime(job.duration) + ' · ' +
+    (job.w ? job.w + '×' + job.h : 'reading') + ' · ' +
+    fmtBytes(job.size) + ' → <b>~' + fmtBytes(job.out) + '</b>' + frame + extra;
+
+  const label = job.status === 'done' ? 'ready'
+    : job.status === 'working' ? Math.round(job.progress) + '%'
+    : job.status === 'error' ? 'failed'
+    : job.mode === 'capture' ? 'capture' : 'queued';
+  job.stateEl.textContent = label;
+  job.stateEl.className = 'row-state' +
+    (job.status === 'done' ? ' ok' : job.status === 'error' ? ' err'
+      : job.status === 'working' ? ' run' : job.mode === 'capture' ? ' cap' : '');
+  job.stateEl.title = job.error || (job.status === 'done' ? fmtBytes(job.blob ? job.blob.size : job.out) : '');
+  job.fillEl.style.width = job.progress + '%';
+  job.fillEl.style.opacity = job.status === 'working' ? '1' : '0';
+  job.fillEl.style.background = job.status === 'error' ? 'var(--bad)' : '';
+  if (job.dlEl) job.dlEl.hidden = job.status !== 'done';
+  job.el.classList.toggle('sel', job === state.sel);
+}
+
+function downloadJob(job) {
+  if (!job || !job.blob) return;
+  const name = aviName(job.outName);
+  triggerDownload(job.blob, name);
+  setStatus('Saved ' + name + ' · ' + fmtBytes(job.blob.size));
+}
+
+function renderAllRows() {
+  state.jobs.forEach(renderRow);
+}
+
+function removeJob(job) {
+  if (job.status === 'working') return;
+  video.pause();
+  URL.revokeObjectURL(job.url);
+  job.el && job.el.remove();
+  state.jobs = state.jobs.filter((j) => j !== job);
+
+  if (state.sel === job) {
+    state.sel = null;
+    video.removeAttribute('src');
+    video.load();
+    canvas.dataset.on = '';
+    $('btnPlay').disabled = true;
+    $('screenEmpty').hidden = state.jobs.length > 0;
+    if (state.jobs.length) select(state.jobs[0]);
+  }
+  sync();
+}
+
+function sync() {
+  const count = state.jobs.length;
+  document.body.classList.toggle('has-clips', count > 0);
+  document.body.classList.toggle('has-sel', !!state.sel);
+  $('screenEmpty').hidden = count > 0;
+  $('queueCount').textContent = count ? count + (count === 1 ? ' file' : ' files') : 'empty';
+
+  const total = state.jobs.reduce((a, j) => a + (j.out || 0), 0);
+  const job = state.sel;
+  const pending = state.jobs.filter((j) => j.status === 'queued' || j.status === 'error');
+  const done = state.jobs.filter((j) => j.status === 'done');
+
+  $('rows').hidden = count === 0;
+  $('qfoot').hidden = count === 0;
+  $('btnClear').hidden = count === 0;
+
+  const engineOff = state.engine !== 'ready';
+  const slow = pending.some((j) => j.mode === 'capture');
+  const allDone = count > 0 && !pending.length && !state.busy && !engineOff;
+  $('btnConvert').hidden = allDone;
+  $('btnConvert').disabled = state.busy || !pending.length || engineOff;
+  $('btnStop').hidden = !state.busy;
+  $('btnStop').disabled = state.cancel;
+  $('convertLabel').textContent = state.busy
+    ? 'Working…'
+    : !count ? 'Add videos to start'
+    : engineOff ? 'Loading converter…'
+    : pending.length ? 'Convert ' + pending.length + (pending.length === 1 ? ' file' : ' files') + (slow ? ' (slow)' : '')
+    : 'All converted';
+  $('btnConvert').title = slow ? 'Clips over 700 MB are captured in real time for the trimmed range' : '';
+
+  const multi = done.length > 1;
+  $('btnZip').hidden = !multi;
+  $('btnZip').disabled = state.zipping || !multi;
+  $('btnSaveOne').hidden = done.length !== 1;
+  const zf = document.querySelector('.zipfield');
+  if (zf) zf.hidden = !multi;
+  if (document.activeElement !== $('zipName') && !$('zipName').value) $('zipName').value = 'mxplayer';
+
+  $('btnSend').hidden = !done.length;
+  $('btnSend').disabled = !link.open || !state.fwOk || state.uploading || !done.length;
+  $('btnSend').title = !link.open ? 'Connect the device first'
+    : !state.fwOk ? 'Flash firmware 1.2.1 first (it verifies uploads)'
+    : 'Upload the finished clips to the card';
+
+  const doneBytes = done.reduce((a, j) => a + j.blob.size, 0);
+  $('qfootTotal').textContent = done.length
+    ? done.length + (done.length === 1 ? ' clip ready · ' : ' clips ready · ') + fmtBytes(doneBytes)
+    : fmtBytes(total) + ' planned';
+
+  const estKb = kbFor(state.q);
+  const kb = job && job.frameKb ? job.frameKb : estKb;
+  $('budgetNow').textContent = (job && job.frameKb ? kb.toFixed(1) : kb) + ' KB';
+  $('budgetFill').style.width = Math.min(100, (kb / 96) * 100).toFixed(0) + '%';
+  $('budgetFill').style.background = kb > 96 ? 'var(--bad)' : '';
+  const perMin = state.fps * kb * 1024 * 60 + (state.audio ? 22050 * 2 * 60 : 0);
+  $('perMin').textContent = fmtBytes(perMin) + ' per minute';
+  $('budgetNote').textContent = state.fps + ' fps' + (kb > 96 ? ' · over budget' : '');
+  $('budgetNote').classList.toggle('over', kb > 96);
+  $('gainOut').textContent = (state.gain > 0 ? '+' : '') + state.gain + ' dB';
+
+  if (job) {
+    $('timeTotal').textContent = fmtTime(job.outT || job.duration);
+    $('timeNow').textContent = fmtTime(video.currentTime || 0);
+    updateTrimUI();
+  } else {
+    $('timeTotal').textContent = '0:00';
+    $('timeNow').textContent = '0:00';
+    $('trimChip').hidden = true;
+  }
+  const left = job ? Math.max(0, (job.outT || job.duration) - (video.currentTime || 0)) : 0;
+  $('timeLeft').textContent = '-' + fmtTime(left);
+
+  const rangeEnd = job ? (job.outT || job.duration) : 0;
+  $('previewTitle').textContent = job ? job.outName : 'Preview';
+  $('previewSpec').textContent = '320 × 240 · ' + state.fps + ' fps';
+
+  if (job && job.duration) {
+    if (document.activeElement !== $('trimIn')) $('trimIn').value = fmtTime(job.inT);
+    if (document.activeElement !== $('trimOut')) $('trimOut').value = fmtTime(rangeEnd);
+    const len = Math.max(0, rangeEnd - job.inT);
+    $('trimLen').textContent = fmtTime(len) + ' · ~' + Math.max(1, Math.round(len * state.fps)) + ' frames';
+  } else {
+    $('trimIn').value = '';
+    $('trimOut').value = '';
+    $('trimLen').textContent = '—';
+  }
+
+  const totalDur = state.jobs.reduce((a, j) => a + Math.max(0, (j.outT || j.duration) - j.inT), 0);
+  const totalFrames = state.jobs.reduce((a, j) => a + Math.round(Math.max(0, (j.outT || j.duration) - j.inT) * state.fps), 0);
+  const totalSrc = state.jobs.reduce((a, j) => a + j.size, 0);
+  $('statClips').textContent = count + (count === 1 ? ' clip' : ' clips');
+  $('statDur').textContent = fmtTime(totalDur);
+  $('statFrames').textContent = totalFrames.toLocaleString();
+  $('statSrc').textContent = fmtBytes(totalSrc);
+  $('statSize').textContent = fmtBytes(total);
+
+  if (!state.busy) $('statusRight').textContent = count ? fmtBytes(total) + ' output' : 'MX Player 1.2.1';
+}
+
+// ---------------------------------------------------------------- trim
+function updateTrimUI() {
+  const job = state.sel;
+  if (!job || !job.duration) {
+    $('tlRange').style.width = '0%';
+    $('hIn').hidden = true;
+    $('hOut').hidden = true;
+    return;
+  }
+  $('hIn').hidden = false;
+  $('hOut').hidden = false;
+
+  const pctIn = (job.inT / job.duration) * 100;
+  const pctOut = (job.outT / job.duration) * 100;
+  $('hIn').style.left = pctIn + '%';
+  $('hOut').style.left = pctOut + '%';
+  $('tlRange').style.left = pctIn + '%';
+  $('tlRange').style.width = Math.max(0, pctOut - pctIn) + '%';
+
+  $('tlPlay').style.left = ((video.currentTime || 0) / job.duration) * 100 + '%';
+
+  const trimmed = job.inT > 0.05 || job.outT < job.duration - 0.05;
+  $('trimChip').hidden = !trimmed;
+  if (trimmed) $('trimText').textContent = fmtTime(job.inT) + ' – ' + fmtTime(job.outT);
+}
+
+function timeFromEvent(e) {
+  const r = $('timeline').getBoundingClientRect();
+  const p = clamp((e.clientX - r.left) / r.width, 0, 1);
+  return p * (state.sel ? state.sel.duration : 0);
+}
+
+$('timeline').addEventListener('pointerdown', (e) => {
+  const job = state.sel;
+  if (!job || !job.duration) return;
+  const onIn = e.target === $('hIn');
+  const onOut = e.target === $('hOut');
+  state.dragging = onIn ? 'in' : onOut ? 'out' : 'seek';
+  $('timeline').setPointerCapture(e.pointerId);
+
+  const t = timeFromEvent(e);
+  if (onIn) job.inT = clamp(t, 0, job.outT - 0.2);
+  else if (onOut) job.outT = clamp(t, job.inT + 0.2, job.duration);
+  else video.currentTime = clamp(t, job.inT, job.outT);
+
+  if (onIn || onOut) {
+    invalidateJob(job);
+    job.out = estimate(job);
+    renderRow(job);
+    sync();
+  }
+  updateTrimUI();
+  drawPreview();
+});
+
+$('timeline').addEventListener('pointermove', (e) => {
+  if (!state.dragging || !state.sel) return;
+  const job = state.sel;
+  const t = timeFromEvent(e);
+
+  if (state.dragging === 'in') job.inT = clamp(t, 0, job.outT - 0.2);
+  else if (state.dragging === 'out') job.outT = clamp(t, job.inT + 0.2, job.duration);
+  else video.currentTime = clamp(t, job.inT, job.outT);
+
+  if (state.dragging !== 'seek') invalidateJob(job);
+  job.out = estimate(job);
+  renderRow(job);
+  sync();
+  updateTrimUI();
+});
+
+$('timeline').addEventListener('pointerup', () => { state.dragging = null; });
+$('timeline').addEventListener('pointercancel', () => { state.dragging = null; });
+
+$('btnTrimReset').addEventListener('click', (e) => {
+  e.stopPropagation();
+  const job = state.sel;
+  if (!job) return;
+  job.inT = 0;
+  job.outT = job.duration;
+  job.out = estimate(job);
+  renderRow(job);
+  sync();
+});
+
+function commitTrim(which) {
+  const job = state.sel;
+  if (!job || !job.duration) return;
+  const t = parseTime(which === 'in' ? $('trimIn').value : $('trimOut').value);
+  if (!isFinite(t)) { sync(); return; }
+  if (which === 'in') job.inT = clamp(t, 0, job.outT - 0.2);
+  else job.outT = clamp(t, job.inT + 0.2, job.duration);
+  const wasDone = job.status === 'done';
+  invalidateJob(job);
+  job.out = estimate(job);
+  renderRow(job);
+  sync();
+  if (wasDone) setStatus('Trim changed — convert again');
+  updateTrimUI();
+}
+
+['trimIn', 'trimOut'].forEach((id) => {
+  $(id).addEventListener('change', () => commitTrim(id === 'trimIn' ? 'in' : 'out'));
+  $(id).addEventListener('keydown', (e) => { if (e.key === 'Enter') e.target.blur(); });
+});
+
+// ---------------------------------------------------------------- playback
+const SPK_ON =
+  '<svg viewBox="0 0 24 24"><path d="M4 9.5h3.2L12 5.5v13L7.2 14.5H4z"/>' +
+  '<path d="M15.5 8.5a5 5 0 0 1 0 7M18 6a8.5 8.5 0 0 1 0 12" style="fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round"/></svg>';
+const SPK_OFF =
+  '<svg viewBox="0 0 24 24"><path d="M4 9.5h3.2L12 5.5v13L7.2 14.5H4z"/>' +
+  '<path d="M16 9.5l5 5M21 9.5l-5 5" style="fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round"/></svg>';
+
+function paintMute() {
+  const on = !video.muted;
+  $('btnMute').innerHTML = on ? SPK_ON : SPK_OFF;
+  $('btnMute').title = on ? 'Mute preview' : 'Unmute preview';
+  $('btnMute').classList.toggle('off', !on);
+}
+
+$('btnMute').addEventListener('click', () => {
+  video.muted = !video.muted;
+  paintMute();
+  setStatus(video.muted ? 'Preview muted' : 'Preview sound on');
+});
+paintMute();
+
+$('btnPlay').addEventListener('click', () => {
+  if (!state.sel) return;
+  if (video.paused) {
+    if (video.currentTime < state.sel.inT || video.currentTime >= state.sel.outT) video.currentTime = state.sel.inT;
+    video.play();
+  } else {
+    video.pause();
+  }
+});
+
+video.addEventListener('play', () => {
+  $('playIcon').innerHTML = '<path d="M8 5h3v14H8zM13 5h3v14h-3z"/>';
+  loop();
+});
+video.addEventListener('pause', () => {
+  $('playIcon').innerHTML = '<path d="M8 5v14l11-7z"/>';
+});
+video.addEventListener('timeupdate', () => {
+  const job = state.sel;
+  if (!job) return;
+  if (!video.paused && video.currentTime >= job.outT) video.currentTime = job.inT;
+  $('timeNow').textContent = fmtTime(video.currentTime);
+  $('timeLeft').textContent = '-' + fmtTime(Math.max(0, (job.outT || job.duration) - video.currentTime));
+  updateTrimUI();
+});
+video.addEventListener('seeked', () => { drawPreview(); updateTrimUI(); });
+video.addEventListener('loadeddata', () => { drawPreview(); updateTrimUI(); });
+
+function loop() {
+  if (video.paused) return;
+  drawPreview();
+  requestAnimationFrame(loop);
+}
+
+// ---------------------------------------------------------------- ffmpeg
+async function ensureFFmpeg() {
+  if (state.ffmpeg) return;
+  const core = new URL('vendor/core/ffmpeg-core.js', location.href).href;
+  const wasm = new URL('vendor/core/ffmpeg-core.wasm', location.href).href;
+
+  state.ffmpeg = FFmpeg.createFFmpeg({ log: true, corePath: core, wasmPath: wasm });
+
+  state.ffmpeg.setLogger(({ message }) => {
+    const m = /time=(\d+):(\d+):(\d+\.\d+)/.exec(message);
+    if (m && state.activeJob) {
+      const t = +m[1] * 3600 + +m[2] * 60 + parseFloat(m[3]);
+      const dur = Math.max(0.2, state.activeJob.outT - state.activeJob.inT);
+      state.activeJob.progress = Math.min(99, (t / dur) * 100);
+      paintProgress(state.activeJob);
+    }
+  });
+
+  await state.ffmpeg.load();
+}
+
+function argsFor(job, inName, outNameFs, alreadyTrimmed = false) {
+  const dur = Math.max(0.2, job.outT - job.inT);
+  const src = alreadyTrimmed
+    ? ['-i', inName, '-t', dur.toFixed(3), '-map', '0:v:0']
+    : ['-ss', job.inT.toFixed(3), '-i', inName, '-t', dur.toFixed(3), '-map', '0:v:0'];
+  const a = src.slice();
+  if (state.audio) a.push('-map', '0:a:0?');
+
+  a.push('-vf',
+    'scale=320:240:force_original_aspect_ratio=decrease:flags=lanczos,' +
+    'pad=320:240:(ow-iw)/2:(oh-ih)/2:color=black,format=yuvj420p');
+  a.push('-c:v', 'mjpeg', '-q:v', String(state.q), '-r', String(state.fps), '-pix_fmt', 'yuvj420p');
+
+  if (state.audio) {
+    a.push('-c:a', 'pcm_s16le', '-ar', '22050', '-ac', '1');
+    if (state.gain !== 0) a.push('-af', 'volume=' + Math.pow(10, state.gain / 20).toFixed(3));
+  } else {
+    a.push('-an');
+  }
+  a.push('-y', outNameFs);
+  return a;
+}
+
+// A copyable command for clips too large for the browser. Names and settings
+// match the queue row, so the result is interchangeable with a browser clip.
+function ffmpegCmd(job) {
+  const dur = Math.max(0.2, (job.outT || job.duration) - job.inT);
+  const parts = [
+    'ffmpeg',
+    '-ss ' + job.inT.toFixed(2),
+    '-i "' + job.name + '"',
+    '-t ' + dur.toFixed(2),
+    '-map 0:v:0',
+    state.audio ? '-map 0:a:0?' : '',
+  ];
+  parts.push('-vf "scale=320:240:force_original_aspect_ratio=decrease:flags=lanczos,' +
+    'pad=320:240:(ow-iw)/2:(oh-ih)/2:color=black,format=yuvj420p"');
+  parts.push('-c:v mjpeg -q:v ' + state.q + ' -r ' + state.fps + ' -pix_fmt yuvj420p');
+  if (state.audio) {
+    parts.push('-c:a pcm_s16le -ar 22050 -ac 1');
+    if (state.gain !== 0) parts.push('-af volume=' + Math.pow(10, state.gain / 20).toFixed(3));
+  } else {
+    parts.push('-an');
+  }
+  parts.push('-y "' + aviName(job.outName) + '"');
+  return parts.filter(Boolean).join(' ');
+}
+
+function paintProgress(job) {
+  job.fillEl && (job.fillEl.style.width = job.progress + '%');
+  if (job.stateEl) job.stateEl.textContent = Math.round(job.progress) + '%';
+
+  if (state.activeJob === job) {
+    $('screenProgress').hidden = false;
+    $('screenProgressFill').style.width = job.progress + '%';
+    $('screenProgressPct').textContent = Math.round(job.progress) + '%';
+
+    const done = state.jobs.filter((j) => j.status === 'done').length;
+    const p = ((done + job.progress / 100) / Math.max(1, state.jobs.length)) * 100;
+    $('overallFill').style.width = p + '%';
+    $('overallPct').textContent = Math.round(p) + '%';
+    $('overallText').textContent = job.capturing
+      ? 'Capturing ' + fmtTime(job.capNow || 0) + ' / ' + fmtTime(job.capDur || 0)
+      : 'Converting ' + (done + 1) + ' of ' + state.jobs.length;
+  }
+}
+
+// ---------------------------------------------------------------- capture
+// Large sources are decoded by the browser itself and recorded at the final
+// size for exactly the trimmed range. Peak memory is the few-MB webm, not
+// the 15 GB source, so the trim works where a direct ffmpeg.wasm run cannot.
+let capAudio = null;
+
+function ensureCaptureAudio() {
+  try {
+    if (!capAudio) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return false;
+      capAudio = new AC();
+    }
+    if (capAudio.state === 'suspended') capAudio.resume().catch(() => {});
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+async function captureClip(job) {
+  if (typeof MediaRecorder === 'undefined') throw new Error('this browser cannot record video');
+  const dur = Math.max(0.2, (job.outT || job.duration) - job.inT);
+
+  const v = document.createElement('video');
+  v.src = job.url;
+  v.playsInline = true;
+  v.preload = 'auto';
+  // Put the capture element on-screen at a real size: Chrome can skip
+  // decoding for a tiny/offscreen video, which produced all-black captures.
+  v.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;opacity:0.01;pointer-events:none;z-index:1;object-fit:contain';
+  $('screen').append(v);
+
+  let stream = null;
+  let srcNode = null;
+  let rec = null;
+
+  try {
+    await new Promise((resolve, reject) => {
+      let done = false;
+      const ok = () => { if (!done && v.videoWidth > 0) { done = true; resolve(); } };
+      v.onloadedmetadata = ok;
+      v.onloadeddata = ok;
+      v.oncanplay = ok;
+      v.onerror = () => { if (!done) { done = true; reject(new Error('this browser cannot decode the clip')); } };
+      setTimeout(() => { if (!done) { done = true; reject(new Error('the clip did not load in time')); } }, 20000);
+    });
+
+    if (job.inT > 0.02) {
+      v.currentTime = job.inT;
+      await Promise.race([
+        new Promise((r) => { v.onseeked = r; }),
+        new Promise((r) => setTimeout(r, 5000)),
+      ]);
+    }
+
+    // wait until the decoder presents a frame before recording starts
+    await new Promise((resolve) => {
+      let done = false;
+      const finish = () => { if (!done) { done = true; resolve(); } };
+      if (v.requestVideoFrameCallback) {
+        v.requestVideoFrameCallback(finish);
+        setTimeout(finish, 1500);
+      } else {
+        setTimeout(finish, 250);
+      }
+    });
+
+    const canvas = document.createElement('canvas');
+    canvas.width = 320;
+    canvas.height = 240;
+    const ctx2 = canvas.getContext('2d');
+
+    const draw = () => {
+      if (!v.videoWidth || !v.videoHeight) return;
+      const s = Math.min(320 / v.videoWidth, 240 / v.videoHeight);
+      const dw = v.videoWidth * s, dh = v.videoHeight * s;
+      ctx2.fillStyle = '#000';
+      ctx2.fillRect(0, 0, 320, 240);
+      ctx2.drawImage(v, (320 - dw) / 2, (240 - dh) / 2, dw, dh);
+    };
+    const isBlank = () => {
+      try {
+        const d = ctx2.getImageData(0, 0, 320, 240).data;
+        for (let i = 0; i < d.length; i += 4 * 61) {
+          if (d[i] + d[i + 1] + d[i + 2] > 30) return false;
+        }
+      } catch (e) { return false; }
+      return true;
+    };
+    draw();
+
+    if (!canvas.captureStream) throw new Error('this browser cannot capture a canvas');
+    stream = canvas.captureStream(0);
+    const vt = stream.getVideoTracks()[0];
+    if (vt && vt.requestFrame) vt.requestFrame();
+
+    let dest = null;
+    if (state.audio && ensureCaptureAudio()) {
+      try {
+        srcNode = capAudio.createMediaElementSource(v);
+        dest = capAudio.createMediaStreamDestination();
+        srcNode.connect(dest);
+        dest.stream.getAudioTracks().forEach((t) => stream.addTrack(t));
+      } catch (e) {
+        srcNode = null;
+        dest = null;
+      }
+    }
+    if (!dest) v.muted = true;
+
+    const mime = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm']
+      .find((m) => MediaRecorder.isTypeSupported(m));
+    rec = new MediaRecorder(stream, mime ? { mimeType: mime, videoBitsPerSecond: 2500000 } : undefined);
+    const chunks = [];
+    rec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
+    const finished = new Promise((resolve, reject) => {
+      rec.onstop = () => resolve(new Blob(chunks, { type: 'video/webm' }));
+      rec.onerror = (e) => reject((e && e.error) || new Error('recording failed'));
+    });
+
+    job.capturing = true;
+    job.capDur = dur;
+    job.capNow = 0;
+    rec.start(250);
+
+    try {
+      await v.play();
+    } catch (e) {
+      v.muted = true;
+      try { await v.play(); } catch (e2) { throw new Error('browser blocked playback - click Convert again'); }
+    }
+
+    const step = 1000 / Math.max(1, state.fps);
+    const started = performance.now();
+    let drawn = 0;
+    let samples = 0;
+    let blanks = 0;
+
+    await new Promise((resolve) => {
+      let last = 0;
+      const tick = (now) => {
+        if (state.cancel) return resolve();
+        if (v.paused || v.ended || v.currentTime >= job.outT - 0.01) return resolve();
+        if (now - last >= step) {
+          draw();
+          if (vt.requestFrame) vt.requestFrame();
+          last = now;
+          drawn++;
+          if (drawn % 15 === 0) {
+            samples++;
+            if (isBlank()) blanks++;
+          }
+        }
+        job.progress = Math.min(99, ((v.currentTime - job.inT) / dur) * 100);
+        job.capNow = Math.max(0, v.currentTime - job.inT);
+        paintProgress(job);
+        if (performance.now() - started > dur * 1200 + 20000) return resolve();
+        requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    });
+
+    try { v.pause(); } catch (e) {}
+    rec.stop();
+    const blob = await finished;
+    job.capturing = false;
+
+    if (state.cancel) throw STOPPED;
+    if (samples >= 3 && blanks === samples) {
+      throw new Error('capture came out blank - use Copy ffmpeg command for this clip');
+    }
+    if (!blob.size) throw new Error('capture produced no data');
+    return blob;
+  } finally {
+    job.capturing = false;
+    try { if (rec && rec.state !== 'inactive') rec.stop(); } catch (e) {}
+    try { if (stream) stream.getTracks().forEach((t) => t.stop()); } catch (e) {}
+    try { srcNode && srcNode.disconnect(); } catch (e) {}
+    try { v.pause(); } catch (e) {}
+    try { v.removeAttribute('src'); v.load(); } catch (e) {}
+    try { v.remove(); } catch (e) {}
+  }
+}
+
+// Read a few MJPEG frames back out of the finished AVI. A black capture used
+// to look like a successful conversion (audio, no picture); refuse to hand
+// that to the user, and use the first good frame as the row thumbnail.
+async function checkOutput(blob) {
+  const buf = new Uint8Array(await blob.arrayBuffer());
+  let movi = -1;
+  for (let i = 0; i + 4 <= buf.length; i++) {
+    if (buf[i] === 0x6d && buf[i + 1] === 0x6f && buf[i + 2] === 0x76 && buf[i + 3] === 0x69) { movi = i; break; }
+  }
+  if (movi < 0) return { ok: false, thumb: null };
+
+  const u32 = (p) => (buf[p] | (buf[p + 1] << 8) | (buf[p + 2] << 16) | (buf[p + 3] << 24)) >>> 0;
+  const frames = [];
+  let pos = movi + 4;
+  let guard = 20000;
+  while (pos + 8 <= buf.length && guard-- > 0) {
+    const id = String.fromCharCode(buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]);
+    const sz = u32(pos + 4);
+    if ((id === '00dc' || id === '00db') && sz > 512 && buf[pos + 8] === 0xff && buf[pos + 9] === 0xd8) {
+      frames.push({ at: pos + 8, size: sz });
+    } else if (id === 'idx1') break;
+    if (sz > 32 * 1024 * 1024) break;
+    pos += 8 + sz + (sz & 1);
+  }
+  if (!frames.length) return { ok: false, thumb: null };
+
+  const decode = async (f) => {
+    const bytes = buf.slice(f.at, f.at + f.size);
+    const b = new Blob([bytes], { type: 'image/jpeg' });
+    if (window.createImageBitmap) return await createImageBitmap(b);
+    return await new Promise((res, rej) => {
+      const img = new Image();
+      img.onload = () => res(img);
+      img.onerror = rej;
+      img.src = URL.createObjectURL(b);
+    });
+  };
+
+  const want = Math.min(8, frames.length);
+  for (let k = 0; k < want; k++) {
+    const f = frames[Math.min(frames.length - 1, Math.floor((k * frames.length) / want))];
+    let bmp = null;
+    try {
+      bmp = await decode(f);
+      const c = document.createElement('canvas');
+      c.width = 32;
+      c.height = 24;
+      const g = c.getContext('2d');
+      g.drawImage(bmp, 0, 0, 32, 24);
+      const d = g.getImageData(0, 0, 32, 24).data;
+      let lit = 0;
+      for (let i = 0; i < d.length; i += 4) if (d[i] + d[i + 1] + d[i + 2] > 24) lit++;
+      if (lit >= 8) {
+        const th = document.createElement('canvas');
+        th.width = 112;
+        th.height = 78;
+        const tg = th.getContext('2d');
+        tg.fillStyle = '#000';
+        tg.fillRect(0, 0, 112, 78);
+        tg.drawImage(bmp, 0, 0, 112, 78);
+        if (bmp.close) bmp.close();
+        return { ok: true, thumb: th.toDataURL('image/jpeg', 0.74) };
+      }
+      if (bmp.close) bmp.close();
+    } catch (e) {
+      if (bmp && bmp.close) bmp.close();
+    }
+  }
+  return { ok: false, thumb: null };
+}
+
+async function convertAll() {
+  if (state.busy || state.engine !== 'ready') return;
+  const queue = state.jobs.filter((j) => j.status === 'queued' || j.status === 'error');
+  if (!queue.length) return;
+
+  ensureCaptureAudio();                   // user gesture: keep the context alive
+
+  state.cancel = false;
+  state.phase = '';
+  state.busy = true;
+  $('overall').hidden = false;
+  $('overallFill').style.width = '0%';
+  $('overallPct').textContent = '0%';
+  $('overallText').textContent = 'Starting';
+  setStatus('Encoding ' + queue.length + ' file(s)…', 'busy');
+  sync();
+
+  let made = 0;
+
+  for (const job of queue) {
+    if (state.cancel) break;
+    job.status = 'working';
+    job.progress = 0;
+    job.error = '';
+    renderRow(job);
+    state.activeJob = job;
+
+    const outFs = 'out.avi';
+    let inName = '';
+
+    try {
+      if (job.mode === 'capture') {
+        state.phase = 'capture';
+        setStatus('Capturing ' + fmtTime(job.outT - job.inT) + ' in real time…', 'busy');
+        const captured = await captureClip(job);
+        inName = 'cap.webm';
+        state.ffmpeg.FS('writeFile', inName, new Uint8Array(await captured.arrayBuffer()));
+      } else {
+        inName = 'src.' + ((job.name.split('.').pop() || 'mp4').toLowerCase());
+        state.ffmpeg.FS('writeFile', inName, await FFmpeg.fetchFile(job.file));
+      }
+
+      state.phase = 'encode';
+      await state.ffmpeg.run(...argsFor(job, inName, outFs, job.mode === 'capture'));
+      if (state.cancel) throw STOPPED;
+
+      const data = state.ffmpeg.FS('readFile', outFs);
+      if (!data || !data.length) throw new Error('empty output');
+
+      job.blob = new Blob([data.buffer], { type: 'video/x-msvideo' });
+      const check = await checkOutput(job.blob);
+      if (!check.ok) throw new Error('output has no picture - the capture was blank');
+      if (check.thumb) job.thumb = check.thumb;
+      job.out = job.blob.size;
+      const dur = Math.max(0.2, job.outT - job.inT);
+      job.frameKb = job.blob.size / Math.max(1, dur * state.fps) / 1024;
+      job.status = 'done';
+      job.progress = 100;
+      made++;
+      renderRow(job);
+      setStatus('Converted ' + job.outName + ' · ' + fmtBytes(job.blob.size));
+    } catch (err) {
+      if (state.cancel || err === STOPPED) {
+        job.status = 'queued';
+        job.progress = 0;
+        job.blob = null;
+        job.error = '';
+        renderRow(job);
+      } else {
+        job.status = 'error';
+        job.blob = null;
+        job.error = (err && err.message) || String(err);
+        renderRow(job);
+        setStatus('Failed: ' + job.error, 'err');
+      }
+    } finally {
+      state.activeJob = null;
+      try { state.ffmpeg && state.ffmpeg.FS('unlink', inName); } catch (e) {}
+      try { state.ffmpeg && state.ffmpeg.FS('unlink', outFs); } catch (e) {}
+      $('screenProgress').hidden = true;
+    }
+  }
+
+  const canceled = state.cancel;
+  state.cancel = false;
+  state.phase = '';
+  state.busy = false;
+  $('overall').hidden = true;
+  sync();
+
+  const failed = state.jobs.filter((j) => j.status === 'error').length;
+  const doneAll = state.jobs.filter((j) => j.status === 'done');
+
+  if (canceled) {
+    setStatus('Rendering stopped');
+  } else if (failed) {
+    setStatus(failed + ' file(s) failed', 'err');
+  } else if (made) {
+    setStatus(doneAll.length > 1
+      ? doneAll.length + ' clips ready — Download ZIP or save a row'
+      : '1 clip ready — Save AVI below, or a row');
+  } else {
+    setStatus('Nothing to convert');
+  }
+}
+
+$('btnConvert').addEventListener('click', convertAll);
+
+function stopRendering() {
+  if (!state.busy || state.cancel) return;
+  state.cancel = true;
+  setStatus('Stopping…', 'busy');
+  sync();
+
+  // A running ffmpeg job cannot be cancelled cooperatively; terminate the
+  // worker and start a fresh one for the next run.
+  if (state.phase === 'encode' && state.ffmpeg) {
+    try { state.ffmpeg.exit(); } catch (e) {}
+    state.ffmpeg = null;
+    state.engine = 'loading';
+    ensureFFmpeg()
+      .then(() => {
+        state.engine = 'ready';
+        sync();
+        devLog('converter restarted after stop', 'dim');
+      })
+      .catch(() => {
+        state.engine = 'error';
+        sync();
+      });
+  }
+}
+
+$('btnStop').addEventListener('click', stopRendering);
+
+$('btnSaveOne').addEventListener('click', () => {
+  const j = state.jobs.find((x) => x.status === 'done');
+  if (j) downloadJob(j);
+});
+
+// ---------------------------------------------------------------- zip
+function uniqueName(used, name) {
+  let n = name;
+  let i = 2;
+  while (used.has(n.toLowerCase())) {
+    n = name.replace(/\.avi$/i, '') + '-' + i + '.avi';
+    i++;
+  }
+  used.add(n.toLowerCase());
+  return n;
+}
+
+async function downloadZip(auto) {
+  const done = state.jobs.filter((j) => j.blob);
+  if (!done.length || state.zipping) return;
+
+  state.zipping = true;
+  sync();
+  setStatus('Packing ' + done.length + ' clip(s)…', 'busy');
+
+  try {
+    const used = new Set();
+    const entries = done.map((j) => ({ name: uniqueName(used, aviName(j.outName)), blob: j.blob }));
+    const zip = await makeZip(entries);
+    const base = sanitize($('zipName').value || 'mxplayer').replace(/\.zip$/i, '') || 'mxplayer';
+    triggerDownload(zip, base + '.zip');
+    setStatus('ZIP ready · ' + fmtBytes(zip.size) + ' · ' + done.length + ' clip(s)');
+  } catch (err) {
+    setStatus('ZIP failed: ' + ((err && err.message) || err), 'err');
+  } finally {
+    state.zipping = false;
+    sync();
+  }
+}
+
+$('btnZip').addEventListener('click', () => downloadZip(false));
+
+// ---------------------------------------------------------------- device
+const BINS = [
+  { name: 'bootloader.bin', addr: 0x0, path: 'flash/bootloader.bin' },
+  { name: 'partitions.bin', addr: 0x8000, path: 'flash/partitions.bin' },
+  { name: 'otadata.bin', addr: 0xe000, path: 'flash/otadata.bin' },
+  { name: 'firmware.bin', addr: 0x10000, path: 'flash/firmware.bin' },
+];
+
+const USB = { 0x1a86: 'CH34x', 0x10c4: 'CP210x', 0x0403: 'FTDI', 0x303a: 'Espressif' };
+
+let fwBins = null;
+let fwMeta = null;
+
+let devLogStarted = false;
+
+function devLog(msg, kind = '') {
+  const box = $('devLog');
+  if (!devLogStarted) { box.innerHTML = ''; devLogStarted = true; }
+  const d = document.createElement('div');
+  if (kind) d.className = kind;
+  d.textContent = msg;
+  box.append(d);
+  while (box.children.length > 160) box.firstElementChild.remove();
+  box.scrollTop = box.scrollHeight;
+  $('logLatest').textContent = msg;
+  $('logLatest').title = msg;
+  if (kind === 'err') setLogOpen(true);
+}
+
+function setLogOpen(on) {
+  $('logBox').classList.toggle('open', on);
+  $('logHead').setAttribute('aria-expanded', on ? 'true' : 'false');
+  if (on) {
+    requestAnimationFrame(() => {
+      const box = $('devLog');
+      box.scrollTop = box.scrollHeight;
+    });
+  }
+}
+
+$('logHead').addEventListener('click', (e) => {
+  if (e.target.closest('#btnLogClear')) return;
+  setLogOpen(!$('logBox').classList.contains('open'));
+});
+$('logHead').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    setLogOpen(!$('logBox').classList.contains('open'));
+  }
+});
+
+$('btnLogClear').addEventListener('click', () => {
+  $('devLog').innerHTML = '<span class="dim">No activity yet.</span>';
+  $('logLatest').textContent = 'Ready';
+  devLogStarted = false;
+});
+
+const devTerminal = {
+  clean: () => {},
+  writeLine: (line) => {
+    if (typeof line === 'string' && line.trim()) {
+      if (/^(Writing at 0x|Hash of data verified|Compressed)/.test(line)) return; // too chatty
+      devLog(line, /error|fail/i.test(line) ? 'err' : 'dim');
+    }
+  },
+  write: () => {},
+};
+
+function envCheck() {
+  const el = $('devEnv');
+  const has = 'serial' in navigator;
+  if (!has) {
+    el.textContent = 'Serial not supported';
+    el.className = 'env err';
+    el.title = 'Use Chrome or Edge on http://127.0.0.1 or https';
+  } else if (!window.isSecureContext) {
+    el.textContent = 'Open via 127.0.0.1 or https';
+    el.className = 'env err';
+  } else {
+    el.textContent = 'Serial ready';
+    el.className = 'env ok';
+  }
+  $('btnFlash').disabled = !has;
+  $('btnConnect').disabled = !has;
+}
+
+const latin1 = (u8) => {
+  let s = '';
+  for (let i = 0; i < u8.length; i += 0x8000) {
+    s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+  }
+  return s;
+};
+
+async function loadFirmware() {
+  if (fwBins) return fwBins;
+  const bins = [];
+  for (const b of BINS) {
+    const res = await fetch(b.path, { cache: 'no-store' });
+    if (!res.ok) throw new Error('missing ' + b.path);
+    const u8 = new Uint8Array(await res.arrayBuffer());
+    bins.push({ data: latin1(u8), address: b.addr, fileName: b.name, size: u8.length });
+  }
+  fwBins = bins;
+  return bins;
+}
+
+function fmtBuilt(s) {
+  if (!s) return '';
+  const d = new Date(String(s).replace(' ', 'T'));
+  if (isNaN(d.getTime())) return String(s);
+  const day = d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+  const time = d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+  return 'built ' + day + ', ' + time;
+}
+
+async function initFirmware() {
+  try {
+    const [bins, metaRes] = await Promise.all([
+      loadFirmware(),
+      fetch('flash/manifest.json', { cache: 'no-store' }).catch(() => null),
+    ]);
+    fwMeta = metaRes && metaRes.ok ? await metaRes.json() : null;
+    const total = bins.reduce((a, b) => a + b.size, 0);
+    $('fwNote').textContent = fwMeta && fwMeta.version ? fwMeta.version : 'Ready';
+    state.fwReady = true;
+    devLog('firmware ready · ' + fmtBytes(total), 'dim');
+  } catch (err) {
+    $('fwNote').textContent = 'Missing';
+    devLog('firmware: ' + err.message, 'err');
+  }
+}
+
+async function openBoard(preferGranted = true) {
+  let port = null;
+  if (preferGranted) {
+    try {
+      const granted = await navigator.serial.getPorts();
+      if (granted.length === 1) {
+        port = granted[0];
+        devLog('using the last port…', 'dim');
+      }
+    } catch (e) {}
+  }
+  if (!port) {
+    devLog('choose the board port…');
+    port = await navigator.serial.requestPort();
+  }
+
+  let lastErr = null;
+  // esptool always syncs at the ROM baud (115200), then switches the stub to
+  // `baudrate`. Retry once at 115200 for adapters that choke on 921600.
+  for (const baud of [921600, 115200]) {
+    try {
+      const transport = new Transport(port, false);
+      const loader = new ESPLoader({
+        transport,
+        baudrate: baud,
+        terminal: devTerminal,
+        enableTracing: false,
+      });
+
+      // loader.main() opens the port itself. Do NOT call port.open() before
+      // this: Web Serial throws "port already open" and the flash never starts.
+      devLog('syncing with the bootloader…' + (baud !== 921600 ? ' (115200 link)' : ''));
+      const chip = await loader.main();
+
+      $('devChip').textContent = chip;
+      $('devGrid').hidden = false;
+      $('connPill').classList.add('on');
+      $('connPill').textContent = chip;
+      $('devPort').textContent = (USB[port.getInfo().usbVendorId] || 'USB') + ' · ' + baud;
+      devLog('connected: ' + chip, 'ok');
+
+      try {
+        await loader.flashId();
+        const kb = await loader.getFlashSize();
+        if (kb) {
+          $('devSize').textContent = (kb / 1024).toFixed(0) + ' MB';
+          devLog('flash: ' + (kb / 1024).toFixed(0) + ' MB', 'ok');
+        }
+      } catch (e) {
+        devLog('flash size not read: ' + e.message, 'dim');
+      }
+
+      return { port, transport, loader, baud };
+    } catch (err) {
+      lastErr = err;
+      // a failed sync usually leaves the port open; close before the retry
+      try { await port.close(); } catch (e) {}
+      devLog('no sync at ' + baud + ': ' + ((err && err.message) || err), 'dim');
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  }
+  throw lastErr || new Error('could not sync');
+}
+
+async function closeBoard(b) {
+  // Transport.disconnect() cancels the reader and closes the port.
+  try { await b.transport.disconnect(); } catch (e) {}
+}
+
+// ---------------------------------------------------------------- device link
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// One port, one reader, kept open for listing, playing, deleting and uploads.
+// Flashing is the only operation that closes it (esptool needs the port).
+const link = {
+  port: null, reader: null, writer: null, open: false, baud: 0,
+  buf: '', listeners: new Set(),
+
+  async pickPort() {
+    try {
+      const granted = await navigator.serial.getPorts();
+      if (granted.length === 1) return granted[0];
+    } catch (e) {}
+    return navigator.serial.requestPort();
+  },
+
+  async connect() {
+    if (this.open) return null;
+    const port = await this.pickPort();
+    let lastErr = null;
+
+    for (const baud of [921600, 115200]) {
+      try {
+        await port.open({ baudRate: baud });
+        this.port = port;
+        this.writer = port.writable.getWriter();
+        this.reader = port.readable.getReader();
+        this.open = true;
+        this.baud = baud;
+        this.buf = '';
+        this.readLoop();
+
+        const lines = await this.collect('ls', /^END$/, 1800);
+        if (lines.some((l) => l.startsWith('LS '))) return lines;
+
+        await this.close();
+      } catch (e) {
+        lastErr = e;
+        await this.close();
+      }
+      await sleepMs(250);
+    }
+    throw lastErr || new Error('the device did not answer');
+  },
+
+  readLoop() {
+    (async () => {
+      const dec = new TextDecoder();
+      try {
+        while (this.open && this.reader) {
+          const { value, done } = await this.reader.read();
+          if (done) break;
+          this.buf += dec.decode(value, { stream: true });
+          let i;
+          while ((i = this.buf.indexOf('\n')) >= 0) {
+            const line = this.buf.slice(0, i).replace(/\r$/, '');
+            this.buf = this.buf.slice(i + 1);
+            for (const fn of [...this.listeners]) {
+              try { fn(line); } catch (e) {}
+            }
+          }
+          if (this.buf.length > 8192) this.buf = this.buf.slice(-1024);
+        }
+      } catch (e) {}
+    })();
+  },
+
+  onLine(fn) {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  },
+
+  async writeText(s) {
+    if (!this.open || !this.writer) throw new Error('device is not connected');
+    await this.writer.write(new TextEncoder().encode(s));
+  },
+
+  async collect(cmd, endRe, timeout = 3000) {
+    const lines = [];
+    let off = () => {};
+    const done = new Promise((resolve) => {
+      off = this.onLine((line) => {
+        lines.push(line);
+        if (endRe.test(line)) { off(); resolve(); }
+      });
+    });
+    try {
+      await this.writeText(cmd + '\n');
+      await Promise.race([done, sleepMs(timeout)]);
+    } finally {
+      off();
+    }
+    return lines;
+  },
+
+  async close() {
+    this.open = false;
+    this.listeners.clear();
+    try { await this.reader?.cancel(); } catch (e) {}
+    try { this.reader?.releaseLock(); } catch (e) {}
+    try { this.writer?.releaseLock(); } catch (e) {}
+    try { await this.port?.close(); } catch (e) {}
+    this.reader = null;
+    this.writer = null;
+    this.port = null;
+    this.baud = 0;
+  },
+};
+
+function parseLs(lines) {
+  let info = null;
+  const files = [];
+  for (const l of lines) {
+    if (l.startsWith('LS ')) {
+      const p = l.split(' ');
+      info = { count: Number(p[1]) || 0, capMB: Number(p[2]) || 0, freeMB: Number(p[3]) || 0 };
+    } else if (l.startsWith('F\t')) {
+      const p = l.split('\t');
+      files.push({ idx: Number(p[1]), size: Number(p[2]), name: p.slice(3).join('\t') });
+    }
+  }
+  return { info, files };
+}
+
+function applyCard(info, files) {
+  state.devFiles = files || [];
+  if (info) {
+    $('cardSize').textContent = info.capMB ? info.capMB + ' MB' : '—';
+    $('cardFree').textContent = info.capMB ? info.freeMB + ' MB' : '—';
+  }
+  const on = link.open;
+  $('cardRows').hidden = !on;
+  $('devList').hidden = !on;
+  $('btnRefresh').hidden = !on;
+  $('cardState').textContent = (on ? 'Online' : 'Not connected') +
+    (files ? ' · ' + files.length + (files.length === 1 ? ' video' : ' videos') : '');
+  $('cardState').style.color = on ? 'var(--good)' : '';
+  renderDevList(files || []);
+}
+
+function renderDevList(files) {
+  const box = $('devList');
+  if (!link.open) {
+    box.innerHTML = '';
+    return;
+  }
+  if (!files.length) {
+    box.innerHTML = '<span class="devlist-empty">No videos on the card.</span>';
+    return;
+  }
+  box.innerHTML = files.map((f) => (
+    '<div class="devrow">' +
+      '<span class="dn" title="' + esc(f.name) + '">' + esc(f.name) + '</span>' +
+      '<span class="ds">' + fmtBytes(f.size) + '</span>' +
+      '<button data-play="' + f.idx + '" title="Play on the device" aria-label="Play this video on the device"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg></button>' +
+      '<button data-del="' + f.idx + '" title="Delete from the card" aria-label="Delete this video from the card"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>' +
+    '</div>'
+  )).join('');
+}
+
+async function connectDevice(silent = false) {
+  if (!('serial' in navigator)) return;
+  if (link.open) { await disconnectDevice(); return; }
+
+  $('btnConnect').disabled = true;
+  $('cardState').textContent = 'connecting…';
+  $('cardState').style.color = '';
+  try {
+    const lines = await link.connect();
+    const { info, files } = parseLs(lines || []);
+    applyCard(info, files);
+
+    const infoLines = await link.collect('info', /^INFO /, 1500);
+    const inf = infoLines.find((l) => l.startsWith('INFO '));
+    if (inf) {
+      const p = inf.split(' ');
+      $('devPort').textContent = 'USB · ' + Math.round(link.baud / 1000) + 'k';
+      $('devChip').textContent = p[1] || '—';
+      $('devSize').textContent = p[2] ? p[2] + ' MB' : '—';
+      $('devGrid').hidden = false;
+      $('fwNote').textContent = p[3] || '';
+      state.fwOk = verAtLeast(p[3] || '0', '1.2.1');
+      if (!state.fwOk) {
+        devLog('firmware ' + (p[3] || '?') + ' cannot verify USB uploads — flash 1.2.1', 'err');
+      }
+      $('connPill').classList.add('on');
+      $('connPill').textContent = (p[1] || 'Device linked');
+    }
+
+    $('btnConnect').textContent = 'Disconnect';
+    $('btnRefresh').disabled = false;
+    devLog('device online: ' + files.length + ' video(s) on the card', 'ok');
+    if (!silent) setStatus('Device connected · ' + files.length + ' video(s)');
+  } catch (err) {
+    $('cardState').textContent = 'offline';
+    $('cardState').style.color = 'var(--bad)';
+    devLog('connect failed: ' + ((err && err.message) || err), 'err');
+    if (!silent) setStatus('Connect failed: ' + ((err && err.message) || err), 'err');
+  } finally {
+    $('btnConnect').disabled = false;
+    sync();
+  }
+}
+
+async function disconnectDevice() {
+  await link.close();
+  state.devFiles = [];
+  state.fwOk = false;
+  $('btnConnect').textContent = 'Connect board';
+  $('btnRefresh').hidden = true;
+  $('btnRefresh').disabled = true;
+  $('cardRows').hidden = true;
+  $('devList').hidden = true;
+  $('cardState').textContent = 'Not connected';
+  $('cardState').style.color = '';
+  $('connPill').classList.remove('on');
+  $('connPill').textContent = 'No device';
+  $('devGrid').hidden = true;
+  $('devPort').textContent = '—';
+  $('devChip').textContent = '—';
+  $('devSize').textContent = '—';
+  $('fwNote').textContent = fwMeta && fwMeta.version ? fwMeta.version : '—';
+  renderDevList([]);
+  sync();
+  setStatus('Device disconnected');
+}
+
+async function refreshCard() {
+  if (!link.open) return;
+  $('btnRefresh').disabled = true;
+  try {
+    const lines = await link.collect('ls', /^END$/, 2500);
+    const { info, files } = parseLs(lines);
+    if (!info) throw new Error('no answer');
+    applyCard(info, files);
+    setStatus(files.length + ' video(s) on the card');
+  } catch (err) {
+    devLog('list failed: ' + ((err && err.message) || err), 'err');
+    setStatus('Could not list the card', 'err');
+  } finally {
+    $('btnRefresh').disabled = !link.open;
+  }
+}
+
+async function playDeviceFile(idx) {
+  if (!link.open) return;
+  try {
+    await link.writeText('quit\n');
+    await sleepMs(120);
+    const lines = await link.collect('play ' + idx, /^(play\[|ERR)/, 2500);
+    if (lines.some((l) => /^play\[/.test(l))) setStatus('Playing on the device');
+    else setStatus('The device did not start the clip', 'err');
+  } catch (err) {
+    setStatus('Play failed: ' + ((err && err.message) || err), 'err');
+  }
+}
+
+async function deleteDeviceFile(idx) {
+  if (!link.open) return;
+  const f = state.devFiles.find((x) => x.idx === idx);
+  if (!confirm('Delete "' + (f ? f.name : 'this video') + '" from the card?')) return;
+  try {
+    await link.writeText('quit\n');
+    await sleepMs(120);
+    const lines = await link.collect('rm ' + idx, /^OK rm /, 3000);
+    const ok = lines.some((l) => /^OK rm \d+ 1$/.test(l));
+    devLog((ok ? 'deleted ' : 'delete failed: ') + (f ? f.name : idx), ok ? 'ok' : 'err');
+    setStatus(ok ? 'Deleted from the card' : 'Delete failed', ok ? '' : 'err');
+    await refreshCard();
+  } catch (err) {
+    setStatus('Delete failed: ' + ((err && err.message) || err), 'err');
+  }
+}
+
+function upProgress(p) {
+  const pct = Math.max(0, Math.min(100, Math.round(p * 100)));
+  $('upFill').style.width = pct + '%';
+  $('upPct').textContent = pct + '%';
+}
+
+async function uploadOne(job) {
+  const name = aviName(job.outName);
+  const buf = new Uint8Array(await job.blob.arrayBuffer());
+  const size = buf.length;
+  const crc = crc32(buf);
+
+  let ready = false;
+  let error = '';
+  let finished = false;
+  let acked = 0;
+  let lastAckAt = Date.now();
+
+  const off = link.onLine((l) => {
+    if (l.startsWith('READY')) ready = true;
+    else if (l.startsWith('P ')) {
+      acked = Math.max(acked, Number(l.slice(2)) || 0);
+      lastAckAt = Date.now();
+      upProgress(Math.min(1, acked / size));
+    } else if (l.startsWith('OK put')) finished = true;
+    else if (l.startsWith('ERR')) { error = l; finished = true; }
+  });
+
+  try {
+    await link.writeText('put ' + size + ' ' + crc + ' ' + name + '\n');
+    const t0 = Date.now();
+    while (!ready && !error && Date.now() - t0 < 3000) await sleepMs(30);
+    if (!ready) throw new Error(error || 'device refused the upload');
+
+    // Keep at most 16 KB in flight. The board acknowledges every 8 KB it has
+    // written, so a slow SD write can never overflow the serial buffer.
+    let sent = 0;
+    const WINDOW = 16384;
+    for (let i = 0; i < size; i += 4096) {
+      while (!error && sent - acked > WINDOW) {
+        if (Date.now() - lastAckAt > 10000) throw new Error('the board stopped acknowledging');
+        await sleepMs(5);
+      }
+      if (error) throw new Error(error.replace(/^ERR /, ''));
+
+      const end = Math.min(size, i + 4096);
+      const chunk = buf.subarray(i, end);
+      await link.writer.write(chunk);
+      sent += chunk.length;
+    }
+
+    const t1 = Date.now();
+    while (!finished && Date.now() - t1 < 90000) await sleepMs(50);
+    if (error) throw new Error(error.replace(/^ERR /, ''));
+    if (!finished) throw new Error('no acknowledgement from the device');
+    upProgress(1);
+  } finally {
+    off();
+  }
+}
+
+async function uploadToCard() {
+  const done = state.jobs.filter((j) => j.blob);
+  if (!link.open || !done.length || state.uploading) return;
+
+  state.uploading = true;
+  $('upBar').hidden = false;
+  upProgress(0);
+  $('btnSend').disabled = true;
+  setStatus('Uploading ' + done.length + ' clip(s) over USB…', 'busy');
+  sync();
+
+  try {
+    await link.writeText('quit\n');
+    await sleepMs(150);
+    for (let i = 0; i < done.length; i++) {
+      setStatus('Uploading ' + (i + 1) + ' of ' + done.length + ' · ' + done[i].outName, 'busy');
+      await uploadOne(done[i]);
+    }
+    await refreshCard();
+    setStatus('Uploaded ' + done.length + ' clip(s) to the card');
+  } catch (err) {
+    setStatus('Upload failed: ' + ((err && err.message) || err), 'err');
+    devLog('upload failed: ' + ((err && err.message) || err), 'err');
+  } finally {
+    state.uploading = false;
+    $('upBar').hidden = true;
+    sync();
+  }
+}
+
+$('btnConnect').addEventListener('click', () => connectDevice(false));
+$('btnRefresh').addEventListener('click', refreshCard);
+$('btnSend').addEventListener('click', uploadToCard);
+
+$('devList').addEventListener('click', (e) => {
+  const p = e.target.closest('[data-play]');
+  const d = e.target.closest('[data-del]');
+  if (p) playDeviceFile(Number(p.dataset.play));
+  else if (d) deleteDeviceFile(Number(d.dataset.del));
+});
+
+
+async function flashBoard() {
+  $('btnFlash').disabled = true;
+  $('flashBar').hidden = false;
+  $('flashFill').style.width = '0%';
+  $('flashPct').textContent = '0%';
+  setStatus('Preparing firmware…', 'busy');
+  devLog('--- flash MX Player ---');
+
+  const wasLinked = link.open;
+  if (link.open) await disconnectDevice();   // esptool needs the port
+
+  let board = null;
+  try {
+    const files = await loadFirmware();
+    devLog('firmware: ' + files.map((f) => f.fileName + ' ' + fmtBytes(f.size)).join(', '), 'dim');
+
+    board = await openBoard();
+
+    const verify = true;
+    devLog('writing ' + files.length + ' images…');
+
+    await board.loader.writeFlash({
+      fileArray: files,
+      flashSize: 'keep',
+      flashMode: 'keep',
+      flashFreq: 'keep',
+      eraseAll: false,
+      compress: true,
+      reportProgress(fi, written, total) {
+        const pct = Math.min(99, Math.round(((fi + written / total) / files.length) * 100));
+        $('flashFill').style.width = pct + '%';
+        $('flashPct').textContent = pct + '%';
+        setStatus('Writing firmware… ' + pct + '%', 'busy');
+      },
+      calculateMD5Hash: verify
+        ? (data) => CryptoJS.MD5(CryptoJS.enc.Latin1.parse(data)).toString()
+        : undefined,
+    });
+
+    $('flashFill').style.width = '100%';
+    $('flashPct').textContent = '100%';
+    devLog('write complete, resetting the board', 'ok');
+    setStatus('Firmware flashed, board restarting');
+    try { await board.loader.hardReset(); } catch (e) {}
+  } catch (err) {
+    if (err && err.name === 'NotFoundError') {
+      devLog('cancelled', 'dim');
+      setStatus('No port selected');
+    } else {
+      devLog('failed: ' + (err.message || err), 'err');
+      setStatus('Flash failed: ' + ((err && err.message) || err), 'err');
+      // leave the board running the old app instead of stuck in the loader
+      if (board) { try { await board.loader.hardReset(); } catch (e) {} }
+    }
+  } finally {
+    if (board) await closeBoard(board);
+    $('flashBar').hidden = true;
+    envCheck();
+    if (wasLinked) setTimeout(() => connectDevice(true), 2600);
+  }
+}
+
+$('btnFlash').addEventListener('click', flashBoard);
+
+// ---------------------------------------------------------------- inputs
+const pickFiles = () => $('fileInput').click();
+$('screenEmpty').addEventListener('click', pickFiles);
+$('screenEmpty').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pickFiles(); }
+});
+$('btnAdd').addEventListener('click', pickFiles);
+$('fileInput').addEventListener('change', (e) => {
+  addFiles(e.target.files);
+  e.target.value = '';
+});
+
+function hasFiles(e) {
+  const t = e.dataTransfer;
+  return !!t && Array.from(t.types || []).includes('Files');
+}
+
+let dragDepth = 0;
+document.addEventListener('dragenter', (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  dragDepth++;
+  $('dropVeil').classList.add('on');
+});
+document.addEventListener('dragover', (e) => {
+  if (hasFiles(e)) e.preventDefault();
+});
+document.addEventListener('dragleave', (e) => {
+  if (!hasFiles(e)) return;
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (!dragDepth) $('dropVeil').classList.remove('on');
+});
+document.addEventListener('drop', (e) => {
+  dragDepth = 0;
+  $('dropVeil').classList.remove('on');
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  addFiles(e.dataTransfer.files);
+});
+
+$('btnClear').addEventListener('click', () => {
+  if (state.busy) return;
+  state.jobs.forEach((j) => URL.revokeObjectURL(j.url));
+  state.jobs = [];
+  state.sel = null;
+  video.pause();
+  video.removeAttribute('src');
+  video.load();
+  $('rows').innerHTML = '';
+  canvas.dataset.on = '';
+  $('screenEmpty').hidden = false;
+  $('btnPlay').disabled = true;
+  sync();
+  setStatus('Queue cleared');
+});
+
+document.querySelectorAll('.seg').forEach((seg) => {
+  seg.addEventListener('click', (e) => {
+    const btn = e.target.closest('button');
+    if (!btn) return;
+    seg.querySelectorAll('button').forEach((b) => b.classList.toggle('is-on', b === btn));
+    const f = seg.dataset.field;
+    const v = Number(btn.dataset.value);
+    if (f === 'audio') state.audio = v === 1;
+    else state[f] = v;
+    const hadDone = state.jobs.some((j) => j.status === 'done');
+    invalidateAll();
+    state.jobs.forEach((j) => {
+      if (j.status !== 'working') {
+        j.out = estimate(j);
+        renderRow(j);
+      }
+    });
+    sync();
+    if (hadDone) setStatus('Settings changed — convert again');
+    save();
+  });
+});
+
+$('gain').addEventListener('input', (e) => {
+  state.gain = Number(e.target.value);
+  const hadDone = state.jobs.some((j) => j.status === 'done');
+  invalidateAll();
+  state.jobs.forEach((j) => {
+    if (j.status !== 'working') {
+      j.out = estimate(j);
+      renderRow(j);
+    }
+  });
+  sync();
+  if (hadDone) setStatus('Settings changed — convert again');
+  save();
+});
+
+$('zipName').addEventListener('input', () => {
+  state.zipName = $('zipName').value;
+  save();
+});
+$('zipName').addEventListener('change', () => {
+  const v = sanitize($('zipName').value).replace(/\.zip$/i, '') || 'mxplayer';
+  $('zipName').value = v;
+  state.zipName = v;
+  save();
+});
+
+document.addEventListener('keydown', (e) => {
+  const tag = (e.target && e.target.tagName || '').toLowerCase();
+  if (tag === 'input' || tag === 'textarea') return;
+  if (e.code === 'Space' && state.sel) {
+    e.preventDefault();
+    $('btnPlay').click();
+  } else if ((e.key === 'Delete' || e.key === 'Backspace') && state.sel) {
+    e.preventDefault();
+    removeJob(state.sel);
+  }
+});
+
+// ---------------------------------------------------------------- persist
+function save() {
+  try {
+    localStorage.setItem('mxp.web', JSON.stringify({
+      fps: state.fps,
+      q: state.q,
+      audio: state.audio,
+      gain: state.gain,
+      zipName: $('zipName').value,
+    }));
+  } catch (e) {}
+}
+
+function load() {
+  try {
+    const s = JSON.parse(localStorage.getItem('mxp.web') || 'null');
+    if (!s) return;
+    if (s.fps) state.fps = s.fps;
+    if (s.q) state.q = s.q;
+    if (typeof s.audio === 'boolean') state.audio = s.audio;
+    if (typeof s.gain === 'number') state.gain = s.gain;
+    if (s.zipName) $('zipName').value = s.zipName;
+
+    document.querySelectorAll('.seg[data-field="fps"] button').forEach((b) => b.classList.toggle('is-on', Number(b.dataset.value) === state.fps));
+    document.querySelectorAll('.seg[data-field="q"] button').forEach((b) => b.classList.toggle('is-on', Number(b.dataset.value) === state.q));
+    document.querySelectorAll('.seg[data-field="audio"] button').forEach((b) => b.classList.toggle('is-on', (Number(b.dataset.value) === 1) === state.audio));
+    $('gain').value = state.gain;
+  } catch (e) {}
+}
+
+// ---------------------------------------------------------------- boot
+
+load();
+sync();
+envCheck();
+setStatus('Loading converter…', 'busy');
+
+ensureFFmpeg()
+  .then(() => {
+    state.engine = 'ready';
+    sync();
+    setStatus('Converter ready');
+    devLog('converter ready', 'ok');
+  })
+  .catch((err) => {
+    state.engine = 'error';
+    sync();
+    setStatus('Converter unavailable: ' + ((err && err.message) || err), 'err');
+  });
+
+initFirmware();
+
+// exposed for console use and automated checks
+window.__rd = {
+  state, addFiles, convertAll, downloadZip, loadFirmware, initFirmware,
+  openBoard, flashBoard, parseTime, commitTrim, ffmpegCmd, video,
+  link, connectDevice, refreshCard, uploadToCard, downloadJob,
+};
