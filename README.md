@@ -151,12 +151,7 @@ The serial monitor runs at 921600 baud.
 
 Measured on the current build: 48% RAM, 23% flash.
 
-The browser flasher uses the prebuilt images in `web/flash/`. After a firmware build, refresh them from the repository root:
-
-```powershell
-cd web
-.\sync-firmware.ps1
-```
+The browser flasher uses the prebuilt images in `web/flash/`. They are built from the firmware in this repository; after a firmware change, replace the four images from `firmware/.pio/build/esp32-s3-devkitc-1/` and update the version, sizes and MD5 hashes in `web/flash/manifest.json`.
 
 ---
 
@@ -182,14 +177,14 @@ GitHub Pages cannot set custom response headers. The hosted page registers a sma
 
 ### Local
 
-Requirements: Python 3 and a Chromium browser.
+Serve the folder with any static file server:
 
-```powershell
+```bash
 cd web
-.\start.ps1
+python -m http.server 8100
 ```
 
-Open **http://127.0.0.1:8100**. The local server sets COOP/COEP directly, so no service worker reload is needed.
+Open **http://127.0.0.1:8100**. The page registers the COOP/COEP service worker on first load, reloads once, and then runs exactly like the hosted copy. Opening `index.html` from disk does not work.
 
 Use `127.0.0.1`, not `localhost`; the browser stores the serial permission for the exact origin.
 
@@ -317,9 +312,6 @@ esp32-pocket-movie-player/
     app.js                queue, trim, ffmpeg, ZIP, esptool, device link
     zip.js                store-only ZIP writer
     coi-serviceworker.min.js
-    serve.py              local server with COOP/COEP
-    start.ps1             launcher
-    sync-firmware.ps1     copy the current build into flash/
     flash/                prebuilt images for the browser flasher
     assets/               wiring diagram shown on the page
     vendor/               ffmpeg.wasm, esptool-js, crypto-js
@@ -346,7 +338,7 @@ esp32-pocket-movie-player/
 | Upload stops partway | Flash firmware 1.2.1; it adds 8 KB acknowledgements and a timeout |
 | Port busy | Close PlatformIO, Arduino or any other serial monitor |
 | Hosted converter stalls | Reload once so the COOP/COEP service worker can take control |
-| Local converter will not start | Run `web\start.ps1`; do not open `index.html` directly |
+| Local converter will not start | Serve `web/` over HTTP; do not open `index.html` directly |
 | Flash cannot sync | Hold BOOT while clicking Flash firmware |
 
 ---

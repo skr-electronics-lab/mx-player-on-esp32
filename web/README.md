@@ -21,17 +21,19 @@ Web Serial work normally.
 
 ## Local
 
-Requirements: Windows with Python 3 and a Chromium browser.
+Serve the folder with any static file server:
 
-```powershell
-.\start.ps1
+```bash
+cd web
+python -m http.server 8100
 ```
 
 Open **http://127.0.0.1:8100**.
 
 Use `127.0.0.1`, not `localhost`; the browser stores the serial permission for
-the exact origin. The local server sets COOP/COEP directly, so the service
-worker does not trigger a reload.
+the exact origin. The page registers its COOP/COEP service worker on first
+load and reloads once, so local behavior matches the hosted copy. `file://`
+will not work.
 
 ---
 
@@ -131,15 +133,9 @@ MD5 verification of every written image is always enabled.
 | `otadata.bin` | `0xe000` |
 | `firmware.bin` | `0x10000` |
 
-After building the firmware in `../firmware`, refresh them with:
-
-```powershell
-.\sync-firmware.ps1
-```
-
-The script copies the current PlatformIO build and regenerates `manifest.json`
-with the version, build time, sizes and MD5 hashes shown next to the Flash
-button.
+After building the firmware in `../firmware`, replace these images from
+`../firmware/.pio/build/esp32-s3-devkitc-1/` and update `manifest.json` with the
+new version, sizes and MD5 hashes shown next to the Flash button.
 
 ---
 
@@ -159,7 +155,7 @@ request after the page loads; the ffmpeg core and esptool bundle are vendored in
 | Symptom | Check |
 |---|---|
 | Hosted converter stalls on load | Reload once so the COOP/COEP service worker can take control |
-| Converter will not start locally | Launch with `start.ps1`; `file://` has no COOP/COEP headers |
+| Converter will not start locally | Serve `web/` over HTTP; `file://` does not work |
 | Web Serial unavailable | Use Chrome or Edge on HTTPS or `http://127.0.0.1:8100` |
 | Port busy | Close other serial monitors |
 | Board not detected | Use a USB data cable, not a charge-only cable |
@@ -179,9 +175,6 @@ web/
   app.js                  queue, trim, ffmpeg, ZIP, esptool, device link
   zip.js                  store-only ZIP writer
   coi-serviceworker.min.js
-  serve.py                static server with COOP/COEP
-  start.ps1               launcher
-  sync-firmware.ps1       copy the current build and manifest
   flash/                  prebuilt images for the browser flasher
   assets/                 wiring diagram used by the page
   vendor/                 ffmpeg core, esptool bundle, crypto-js

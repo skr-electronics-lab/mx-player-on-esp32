@@ -293,13 +293,11 @@ window.addEventListener("load", function () {
       "<div class=\"fallback-card\">" +
       "<div class=\"fallback-title\">" + text + "</div>" +
       "<p>" + detail + "</p>" +
-      "<code>cd web<br>.\\start.ps1</code>" +
-      "<p class=\"fallback-foot\">Then open http://127.0.0.1:8100</p>" +
       "</div>";
     document.body.appendChild(el);
   }
   if (location.protocol === "file:") {
-    banner("Opened from disk", "The browser blocks this page when it is loaded as a file. Run the launcher and use the local address.");
+    banner("Opened from disk", "This page has to be served over HTTP. Use the hosted converter, or serve the web folder with any static file server.");
   } else {
     setTimeout(function () {
       if (!window.__rd) banner("Script failed to load", "The app module did not run. Reload with Ctrl+Shift+R, and check the browser console.");

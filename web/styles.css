@@ -15,14 +15,7 @@
   text-align: center;
 }
 .fallback-title { font-size: 15px; font-weight: 600; color: #e6e6e8; margin-bottom: 8px; }
-.fallback p { margin: 0 0 12px; font-size: 13px; color: #9a9aa2; line-height: 1.55; }
-.fallback code {
-  display: inline-block; text-align: left;
-  padding: 8px 12px; border-radius: 6px;
-  background: #141416; border: 1px solid #2e2e33;
-  font: 12px/1.6 ui-monospace, Consolas, monospace; color: #d6d6dc;
-}
-.fallback-foot { margin: 12px 0 0; font-size: 12px; color: #76767e; }
+.fallback p { margin: 0; font-size: 13px; color: #9a9aa2; line-height: 1.55; }
 
 :root {
   --bg: #0b0b0c;
