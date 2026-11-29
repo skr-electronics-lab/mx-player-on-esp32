@@ -34,7 +34,7 @@ jobs:
         run: |
           mkdir -p _site
           cp web/index.html web/styles.css web/app.js web/zip.js web/coi-serviceworker.min.js _site/
-          cp -r web/vendor web/flash _site/
+          cp -r web/vendor web/flash web/assets _site/
 
       - uses: actions/upload-pages-artifact@v3
         with:

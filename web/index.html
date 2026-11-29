@@ -3,7 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MX Player on ESP32</title>
+<title>MX Player on ESP32 — Pocket Movie Player</title>
+<meta name="description" content="Trim and convert video to 320×240 MJPEG AVI with sound, flash the handheld and send clips to its SD card — all in the browser.">
+<meta name="theme-color" content="#0d0d0f">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b0b0c'/%3E%3Ctext x='16' y='22' font-family='Arial,sans-serif' font-size='14' font-weight='700' fill='%233b82f6' text-anchor='middle'%3EMX%3C/text%3E%3C/svg%3E">
 <link rel="stylesheet" href="styles.css">
 <script src="coi-serviceworker.min.js"></script>
@@ -14,8 +16,8 @@
 
   <header class="top">
     <div class="brand">
-      <span class="brand-name"><b>MX</b> Player</span>
-      <span class="brand-platform">ESP32</span>
+      <span class="brand-name"><b>MX</b> Player on ESP32</span>
+      <span class="brand-role">Converter &amp; Flasher</span>
     </div>
 
     <div class="top-right">
@@ -246,6 +248,14 @@
             <span id="upPct">0%</span>
           </div>
         </div>
+
+        <div class="rail-sec">
+          <div class="rail-sec-head"><span>Wiring</span><span class="rail-note">TFT · SD · speaker</span></div>
+          <button class="wiring-thumb" id="btnWiring" type="button" title="Open the wiring diagram">
+            <img src="assets/wiring-diagram.webp" width="1800" height="1013" loading="lazy" decoding="async"
+                 alt="Wiring diagram: ESP32-S3 dev board with a 2.8-inch TFT, microSD module, MAX98357A amplifier and speaker">
+          </button>
+        </div>
       </div>
     </aside>
   </main>
@@ -259,6 +269,15 @@
   <div class="dropveil" id="dropVeil">
     <div><svg viewBox="0 0 24 24"><path d="M12 16V4m0 0L7 9m5-5l5 5"/><path d="M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg><strong>Drop to add</strong><span>MKV, MP4, MOV, AVI, WebM</span></div>
   </div>
+
+  <dialog class="lightbox" id="wiringDialog" aria-label="Wiring diagram">
+    <div class="lightbox-bar">
+      <span>Wiring diagram</span>
+      <button class="btn btn-quiet" id="btnWiringClose" type="button">Close</button>
+    </div>
+    <img src="assets/wiring-diagram.webp" width="1800" height="1013"
+         alt="ESP32-S3 dev board wired to a 2.8-inch TFT, microSD module, MAX98357A amplifier and 4-8 ohm speaker">
+  </dialog>
 </div>
 
 <script src="vendor/ffmpeg/ffmpeg.min.js"></script>

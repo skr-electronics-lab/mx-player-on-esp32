@@ -183,6 +183,7 @@ web/
   start.ps1               launcher
   sync-firmware.ps1       copy the current build and manifest
   flash/                  prebuilt images for the browser flasher
+  assets/                 wiring diagram used by the page
   vendor/                 ffmpeg core, esptool bundle, crypto-js
 ```
 

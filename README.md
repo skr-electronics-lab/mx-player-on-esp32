@@ -116,6 +116,8 @@ The firmware targets the N16R8 module, but the partition table is 4 MB so the im
 
 The display, touch controller and microSD share one SPI bus with separate chip selects.
 
+![Wiring diagram: ESP32-S3 dev board with a 2.8-inch TFT, microSD module, MAX98357A amplifier and speaker](web/assets/wiring-diagram.webp)
+
 **MAX98357A:** connect `VIN` and `SD` to **3.3 V**, not the devkit's 5 V pin. `SD` must be on the same rail as `VIN`; if it is tied low or left floating, the amplifier stays muted without an error.
 
 **microSD:** the firmware mounts the card at **4 MHz**. Higher rates mounted but failed after roughly 30 seconds of playback on the tested wiring. A faster card will not fix a marginal bus.
@@ -319,6 +321,7 @@ esp32-pocket-movie-player/
     start.ps1             launcher
     sync-firmware.ps1     copy the current build into flash/
     flash/                prebuilt images for the browser flasher
+    assets/               wiring diagram shown on the page
     vendor/               ffmpeg.wasm, esptool-js, crypto-js
   assets/                 README images
   .github/workflows/

@@ -1242,6 +1242,16 @@ $('btnLogClear').addEventListener('click', () => {
   devLogStarted = false;
 });
 
+const wiringDialog = $('wiringDialog');
+$('btnWiring').addEventListener('click', () => {
+  if (typeof wiringDialog.showModal === 'function') wiringDialog.showModal();
+  else wiringDialog.setAttribute('open', '');
+});
+$('btnWiringClose').addEventListener('click', () => wiringDialog.close());
+wiringDialog.addEventListener('click', (e) => {
+  if (e.target === wiringDialog) wiringDialog.close();
+});
+
 const devTerminal = {
   clean: () => {},
   writeLine: (line) => {
@@ -1264,7 +1274,7 @@ function envCheck() {
     el.textContent = 'Open via 127.0.0.1 or https';
     el.className = 'env err';
   } else {
-    el.textContent = 'Serial ready';
+    el.textContent = 'Serial available';
     el.className = 'env ok';
   }
   $('btnFlash').disabled = !has;
