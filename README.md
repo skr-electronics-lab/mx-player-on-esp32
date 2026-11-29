@@ -116,7 +116,7 @@ The firmware targets the N16R8 module, but the partition table is 4 MB so the im
 
 The display, touch controller and microSD share one SPI bus with separate chip selects.
 
-![Wiring diagram: ESP32-S3 dev board with a 2.8-inch TFT, microSD module, MAX98357A amplifier and speaker](web/assets/wiring-diagram.webp)
+![Wiring diagram: ESP32-S3 dev board wired to a 2.8-inch TFT, microSD module, MAX98357A amplifier, speaker and 1000 µF capacitor](web/assets/mx-player-wiring.webp)
 
 **MAX98357A:** connect `VIN` and `SD` to **3.3 V**, not the devkit's 5 V pin. `SD` must be on the same rail as `VIN`; if it is tied low or left floating, the amplifier stays muted without an error.
 
