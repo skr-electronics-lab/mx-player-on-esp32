@@ -26,6 +26,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         ".css": "text/css",
         ".avi": "video/x-msvideo",
         ".bin": "application/octet-stream",
+        ".webp": "image/webp",
     }
 
     def __init__(self, *args, **kwargs):
