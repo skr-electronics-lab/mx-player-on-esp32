@@ -10,7 +10,7 @@ A handheld MJPEG video player with sound for the ESP32-S3. It plays standard AVI
 [![Hardware: ESP32-S3](https://img.shields.io/badge/Hardware-ESP32--S3-red.svg)](https://www.espressif.com/)
 [![Display: ILI9341 320x240](https://img.shields.io/badge/Display-ILI9341%20320x240-purple.svg)](#wiring)
 [![Build: PlatformIO](https://img.shields.io/badge/Build-PlatformIO-orange.svg)](https://platformio.org/)
-[![Web converter](https://img.shields.io/badge/Web%20converter-Live-3b82f6.svg)](https://skr-electronics-lab.github.io/esp32-pocket-movie-player/)
+[![Web converter](https://img.shields.io/badge/Web%20converter-Live-3b82f6.svg)](https://skr-electronics-lab.github.io/mx-player-on-esp32/)
 
 <a href="https://ko-fi.com/skrelectronicslab">
   <img src="assets/kofi_button.svg" alt="Support on Ko-fi" height="44">
@@ -49,7 +49,7 @@ The project has two parts:
 1. **Firmware** in `firmware/`: a thumbnail library, a full-screen AVI player with touch controls, gestures, audio and settings.
 2. **Web converter** in `web/`: a browser app that trims and converts any video to the player's format, flashes the firmware over Web Serial, and lists, plays, deletes and uploads files on the card.
 
-The converter is hosted at **[skr-electronics-lab.github.io/esp32-pocket-movie-player](https://skr-electronics-lab.github.io/esp32-pocket-movie-player/)**. It can also run from the `web/` folder on a local machine.
+The converter is hosted at **[skr-electronics-lab.github.io/mx-player-on-esp32](https://skr-electronics-lab.github.io/mx-player-on-esp32/)**. It can also run from the `web/` folder on a local machine.
 
 There is no Wi-Fi in the firmware and no cloud service anywhere. Videos are stored as standard AVI files, not a custom container.
 
@@ -129,8 +129,8 @@ The display, touch controller and microSD share one SPI bus with separate chip s
 Requirements: PlatformIO with the Espressif 32 platform.
 
 ```bash
-git clone https://github.com/skr-electronics-lab/esp32-pocket-movie-player.git
-cd esp32-pocket-movie-player/firmware
+git clone https://github.com/skr-electronics-lab/mx-player-on-esp32.git
+cd mx-player-on-esp32/firmware
 
 pio run
 pio run --target upload
@@ -171,7 +171,7 @@ The firmware reads AVI headers only, plus the first frame for each thumbnail. It
 
 ### Hosted
 
-Open **[skr-electronics-lab.github.io/esp32-pocket-movie-player](https://skr-electronics-lab.github.io/esp32-pocket-movie-player/)** in Chrome, Edge, Brave or Opera on a computer with Web Serial support.
+Open **[skr-electronics-lab.github.io/mx-player-on-esp32](https://skr-electronics-lab.github.io/mx-player-on-esp32/)** in Chrome, Edge, Brave or Opera on a computer with Web Serial support.
 
 GitHub Pages cannot set custom response headers. The hosted page registers a small service worker (`coi-serviceworker`) that adds the COOP/COEP headers required by the threaded ffmpeg.wasm core. The first load reloads once, then the converter is fully local.
 
@@ -292,7 +292,7 @@ A three-minute clip at 15 fps and balanced quality is typically 20-30 MB.
 ## Project layout
 
 ```text
-esp32-pocket-movie-player/
+mx-player-on-esp32/
   firmware/
     include/
       app_config.h        pins, limits, version

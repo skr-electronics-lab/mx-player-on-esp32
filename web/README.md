@@ -10,7 +10,7 @@ Part of [MX Player on ESP32](../README.md).
 
 ## Hosted
 
-Open **[skr-electronics-lab.github.io/esp32-pocket-movie-player](https://skr-electronics-lab.github.io/esp32-pocket-movie-player/)** in Chrome, Edge, Brave or Opera on a computer.
+Open **[skr-electronics-lab.github.io/mx-player-on-esp32](https://skr-electronics-lab.github.io/mx-player-on-esp32/)** in Chrome, Edge, Brave or Opera on a computer.
 
 GitHub Pages cannot set custom response headers. The page registers
 `coi-serviceworker.min.js`, which adds the COOP/COEP headers needed by the
