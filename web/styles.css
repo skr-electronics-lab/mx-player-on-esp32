@@ -39,7 +39,6 @@
   --r-lg: 12px;
   --r-md: 8px;
   --r-sm: 8px;
-  --shadow: 0 30px 80px rgba(0, 0, 0, 0.6), 0 4px 14px rgba(0, 0, 0, 0.4);
 }
 
 * { box-sizing: border-box; }
@@ -102,6 +101,17 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round
 }
 .pill i { display: none; }
 .pill.on { color: var(--text); }
+
+.gh {
+  display: grid; place-items: center;
+  width: 30px; height: 30px;
+  border-radius: var(--r-sm);
+  color: var(--dim);
+  transition: background 0.16s ease, color 0.16s ease;
+}
+.gh:hover { color: var(--text); background: var(--panel-2); }
+.gh:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.gh svg { width: 18px; height: 18px; fill: currentColor; stroke: none; }
 
 .btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
@@ -187,10 +197,6 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: var(--r-lg);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.04),
-    0 30px 80px rgba(0, 0, 0, 0.6),
-    0 4px 14px rgba(0, 0, 0, 0.4);
   min-height: 0;
 }
 
@@ -682,7 +688,7 @@ input[type="range"]::-webkit-slider-thumb {
   max-width: min(1500px, 94vw);
   max-height: 92vh;
   overflow: hidden;
-  box-shadow: 0 40px 120px rgba(0, 0, 0, 0.7);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
 }
 .lightbox::backdrop { background: rgba(5, 5, 7, 0.82); }
 .lightbox-bar {
