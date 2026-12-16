@@ -14,6 +14,8 @@ const state = {
   q: 6,
   audio: true,
   gain: 6,
+  w: 320,
+  h: 240,
   busy: false,
   cancel: false,
   phase: '',
@@ -477,7 +479,7 @@ function sync() {
 
   const rangeEnd = job ? (job.outT || job.duration) : 0;
   $('previewTitle').textContent = job ? job.outName : 'Preview';
-  $('previewSpec').textContent = '320 × 240 · ' + state.fps + ' fps';
+  $('previewSpec').textContent = state.w + ' × ' + state.h + ' · ' + state.fps + ' fps';
 
   if (job && job.duration) {
     if (document.activeElement !== $('trimIn')) $('trimIn').value = fmtTime(job.inT);
@@ -694,8 +696,8 @@ function argsFor(job, inName, outNameFs, alreadyTrimmed = false) {
   if (state.audio) a.push('-map', '0:a:0?');
 
   a.push('-vf',
-    'scale=320:240:force_original_aspect_ratio=decrease:flags=lanczos,' +
-    'pad=320:240:(ow-iw)/2:(oh-ih)/2:color=black,format=yuvj420p');
+    `scale=${state.w}:${state.h}:force_original_aspect_ratio=decrease:flags=lanczos,` +
+    `pad=${state.w}:${state.h}:(ow-iw)/2:(oh-ih)/2:color=black,format=yuvj420p`);
   a.push('-c:v', 'mjpeg', '-q:v', String(state.q), '-r', String(state.fps), '-pix_fmt', 'yuvj420p');
 
   if (state.audio) {
@@ -720,8 +722,8 @@ function ffmpegCmd(job) {
     '-map 0:v:0',
     state.audio ? '-map 0:a:0?' : '',
   ];
-  parts.push('-vf "scale=320:240:force_original_aspect_ratio=decrease:flags=lanczos,' +
-    'pad=320:240:(ow-iw)/2:(oh-ih)/2:color=black,format=yuvj420p"');
+  parts.push('-vf "scale=' + state.w + ':' + state.h + ':force_original_aspect_ratio=decrease:flags=lanczos,' +
+    'pad=' + state.w + ':' + state.h + ':(ow-iw)/2:(oh-ih)/2:color=black,format=yuvj420p"');
   parts.push('-c:v mjpeg -q:v ' + state.q + ' -r ' + state.fps + ' -pix_fmt yuvj420p');
   if (state.audio) {
     parts.push('-c:a pcm_s16le -ar 22050 -ac 1');
@@ -1901,8 +1903,12 @@ document.querySelectorAll('.seg').forEach((seg) => {
     if (!btn) return;
     seg.querySelectorAll('button').forEach((b) => b.classList.toggle('is-on', b === btn));
     const f = seg.dataset.field;
-    const v = Number(btn.dataset.value);
-    if (f === 'audio') state.audio = v === 1;
+    const raw = btn.dataset.value;
+    const v = Number(raw);
+    if (f === 'size') {
+      const [sw, sh] = raw.split('x').map(Number);
+      if (sw && sh) { state.w = sw; state.h = sh; }
+    } else if (f === 'audio') state.audio = v === 1;
     else state[f] = v;
     const hadDone = state.jobs.some((j) => j.status === 'done');
     invalidateAll();
@@ -1964,6 +1970,8 @@ function save() {
       q: state.q,
       audio: state.audio,
       gain: state.gain,
+      w: state.w,
+      h: state.h,
       zipName: $('zipName').value,
     }));
   } catch (e) {}
@@ -1977,11 +1985,13 @@ function load() {
     if (s.q) state.q = s.q;
     if (typeof s.audio === 'boolean') state.audio = s.audio;
     if (typeof s.gain === 'number') state.gain = s.gain;
+    if (s.w && s.h) { state.w = s.w; state.h = s.h; }
     if (s.zipName) $('zipName').value = s.zipName;
 
     document.querySelectorAll('.seg[data-field="fps"] button').forEach((b) => b.classList.toggle('is-on', Number(b.dataset.value) === state.fps));
     document.querySelectorAll('.seg[data-field="q"] button').forEach((b) => b.classList.toggle('is-on', Number(b.dataset.value) === state.q));
     document.querySelectorAll('.seg[data-field="audio"] button').forEach((b) => b.classList.toggle('is-on', (Number(b.dataset.value) === 1) === state.audio));
+    document.querySelectorAll('.seg[data-field="size"] button').forEach((b) => b.classList.toggle('is-on', b.dataset.value === state.w + 'x' + state.h));
     $('gain').value = state.gain;
   } catch (e) {}
 }
