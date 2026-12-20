@@ -1188,16 +1188,28 @@ async function downloadZip(auto) {
 $('btnZip').addEventListener('click', () => downloadZip(false));
 
 // ---------------------------------------------------------------- device
-const BINS = [
-  { name: 'bootloader.bin', addr: 0x0, path: 'flash/bootloader.bin' },
-  { name: 'partitions.bin', addr: 0x8000, path: 'flash/partitions.bin' },
-  { name: 'otadata.bin', addr: 0xe000, path: 'flash/otadata.bin' },
-  { name: 'firmware.bin', addr: 0x10000, path: 'flash/firmware.bin' },
-];
+const BOARDS = {
+  s3:   { label: '2.8" ESP32-S3', boot: 0x0,    dir: 'flash/' },
+  mini: { label: '1.8" ESP32',    boot: 0x1000, dir: 'flash/mini/' },
+};
+
+function boardKeyForChip(chip) {
+  return /ESP32-S3/i.test(chip || '') ? 's3' : 'mini';
+}
+
+function binsFor(key) {
+  const b = BOARDS[key];
+  return [
+    { name: 'bootloader.bin', addr: b.boot, path: b.dir + 'bootloader.bin' },
+    { name: 'partitions.bin', addr: 0x8000, path: b.dir + 'partitions.bin' },
+    { name: 'otadata.bin', addr: 0xe000, path: b.dir + 'otadata.bin' },
+    { name: 'firmware.bin', addr: 0x10000, path: b.dir + 'firmware.bin' },
+  ];
+}
 
 const USB = { 0x1a86: 'CH34x', 0x10c4: 'CP210x', 0x0403: 'FTDI', 0x303a: 'Espressif' };
 
-let fwBins = null;
+let fwCache = {};
 let fwMeta = null;
 
 let devLogStarted = false;
@@ -1291,16 +1303,16 @@ const latin1 = (u8) => {
   return s;
 };
 
-async function loadFirmware() {
-  if (fwBins) return fwBins;
+async function loadFirmware(key = 's3') {
+  if (fwCache[key]) return fwCache[key];
   const bins = [];
-  for (const b of BINS) {
+  for (const b of binsFor(key)) {
     const res = await fetch(b.path, { cache: 'no-store' });
     if (!res.ok) throw new Error('missing ' + b.path);
     const u8 = new Uint8Array(await res.arrayBuffer());
     bins.push({ data: latin1(u8), address: b.addr, fileName: b.name, size: u8.length });
   }
-  fwBins = bins;
+  fwCache[key] = bins;
   return bins;
 }
 
@@ -1315,15 +1327,16 @@ function fmtBuilt(s) {
 
 async function initFirmware() {
   try {
-    const [bins, metaRes] = await Promise.all([
-      loadFirmware(),
+    const [bins, miniBins, metaRes] = await Promise.all([
+      loadFirmware('s3'),
+      loadFirmware('mini').catch(() => null),
       fetch('flash/manifest.json', { cache: 'no-store' }).catch(() => null),
     ]);
     fwMeta = metaRes && metaRes.ok ? await metaRes.json() : null;
     const total = bins.reduce((a, b) => a + b.size, 0);
     $('fwNote').textContent = fwMeta && fwMeta.version ? fwMeta.version : 'Ready';
     state.fwReady = true;
-    devLog('firmware ready · ' + fmtBytes(total), 'dim');
+    devLog('firmware ready · S3 ' + fmtBytes(total) + (miniBins ? ' · mini ' + fmtBytes(miniBins.reduce((a, b) => a + b.size, 0)) : ''), 'dim');
   } catch (err) {
     $('fwNote').textContent = 'Missing';
     devLog('firmware: ' + err.message, 'err');
@@ -1790,10 +1803,12 @@ async function flashBoard() {
 
   let board = null;
   try {
-    const files = await loadFirmware();
-    devLog('firmware: ' + files.map((f) => f.fileName + ' ' + fmtBytes(f.size)).join(', '), 'dim');
-
     board = await openBoard();
+    const chip = ($('devChip').textContent || '').trim();
+    const key = boardKeyForChip(chip);
+    const files = await loadFirmware(key);
+    devLog('board: ' + chip + ' → flashing ' + BOARDS[key].label + ' firmware', 'ok');
+    devLog('firmware: ' + files.map((f) => f.fileName + ' ' + fmtBytes(f.size)).join(', '), 'dim');
 
     const verify = true;
     devLog('writing ' + files.length + ' images…');
@@ -1835,7 +1850,15 @@ async function flashBoard() {
     if (board) await closeBoard(board);
     $('flashBar').hidden = true;
     envCheck();
-    if (wasLinked) setTimeout(() => connectDevice(true), 2600);
+    // The board resets after flashing and takes a moment to boot the app.
+    // Retry a few times so the Card panel switches to the board by itself.
+    setTimeout(async () => {
+      for (let i = 0; i < 4 && !link.open; i++) {
+        await connectDevice(true);
+        if (link.open) break;
+        await sleepMs(1200);
+      }
+    }, 2400);
   }
 }
 
@@ -2017,6 +2040,21 @@ ensureFFmpeg()
   });
 
 initFirmware();
+
+// If a board was already granted permission (plugged in before or now),
+// switch the Card panel to it without waiting for a click.
+async function autoConnect() {
+  if (!('serial' in navigator) || link.open) return;
+  try {
+    const ports = await navigator.serial.getPorts();
+    if (!ports.length) return;
+  } catch (e) { return; }
+  await connectDevice(true);
+}
+if ('serial' in navigator) {
+  navigator.serial.addEventListener('connect', () => setTimeout(autoConnect, 600));
+  setTimeout(autoConnect, 1800);
+}
 
 // exposed for console use and automated checks
 window.__rd = {
