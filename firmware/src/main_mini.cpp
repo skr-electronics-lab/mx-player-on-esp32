@@ -315,6 +315,7 @@ static void exitPlayer() {
     audio.end();
     g_seekBack = 0;
     buildLibrary();
+    lv_refr_now(nullptr);
 }
 
 static void playerLoop() {
@@ -380,7 +381,6 @@ static void initDisplay() {
     digitalWrite(PIN_TFT_BL, LOW);
     tft.init();
     tft.setRotation(1);
-    tft.setSwapBytes(true);
     tft.fillScreen(RC_BG);
     digitalWrite(PIN_TFT_BL, HIGH);
 }
@@ -414,6 +414,7 @@ void setup() {
     Serial.printf("clips: %u\n", (unsigned)clips.size());
     initLvgl();
     buildLibrary();
+    lv_refr_now(nullptr);
 }
 
 void loop() {
