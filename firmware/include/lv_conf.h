@@ -43,7 +43,7 @@
     /*All five screens (splash/connecting/portal/main/settings) live at once, so
      *the pool is sized for the whole UI rather than a single active screen.*/
     #if defined(BOARD_MINI_ST7735)
-    #define LV_MEM_SIZE (48U * 1024U)
+    #define LV_MEM_SIZE (32U * 1024U)
 #else
     #define LV_MEM_SIZE (80U * 1024U)
 #endif
@@ -164,7 +164,11 @@
 
 /*Only the Montserrat sizes used by the UI are enabled to keep the binary lean.*/
 #define LV_FONT_MONTSERRAT_8  0
+#if defined(BOARD_MINI_ST7735)
+#define LV_FONT_MONTSERRAT_10 1
+#else
 #define LV_FONT_MONTSERRAT_10 0
+#endif
 #define LV_FONT_MONTSERRAT_12 1
 #define LV_FONT_MONTSERRAT_14 1
 #define LV_FONT_MONTSERRAT_16 1

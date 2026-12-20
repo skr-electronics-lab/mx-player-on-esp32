@@ -1180,6 +1180,7 @@ static void buildSettings() {
 }
 
 static void openSettingsCb(lv_event_t *e) {
+    if (!scrSettings) return;
     lv_slider_set_value(brightSlider, brightness, LV_ANIM_OFF);
     lv_slider_set_value(volSlider, volume, LV_ANIM_OFF);
     updateBrightLabel();
@@ -1860,7 +1861,7 @@ static void cycleZoom() {
     player.setZoom(next);
 
     // keep the settings presets in sync when we land on one of them
-    if (next < 0.03f) zoomIdx = 0;
+    if (fabsf(next - fit) < 0.03f) zoomIdx = 0;
     else if (next > 1.47f && next < 1.53f) zoomIdx = 2;
     else if (next > fill - 0.03f && next < fill + 0.03f) zoomIdx = 1;
 }
@@ -2381,6 +2382,7 @@ static void onRelease(int x, int y) {
     if (freshTap && (millis() - lastShowMs) < 320) {
         const bool onControl =
             hit(R_PLAY, pressX, pressY) || hit(R_BACK, pressX, pressY) ||
+            hit(R_LOCK_HIT, pressX, pressY) ||
             hit(R_ZOOM_HIT, pressX, pressY) || hit(R_PREV, pressX, pressY) ||
             hit(R_NEXT, pressX, pressY) || hit(R_B10, pressX, pressY) ||
             hit(R_F10, pressX, pressY) || hit(R_SEEK, pressX, pressY);
@@ -2648,8 +2650,11 @@ void setup() {
 
     // microSD - the module needs its CS held high and MISO pulled up
     // before the card will answer on the shared bus
+    // Always build settings so tapping the gear never dereferences null widgets
+    // even if no card was mounted at boot.
     if (!mountSD()) {
         Serial.println("SD mount failed - check CS 9 / MISO 16 / card format");
+        buildSettings();
         showMessage("No SD card", "Insert a FAT32 card with .avi files");
         gWatchdogArmed = true;
         return;
@@ -3033,15 +3038,29 @@ static void handleCommand(const String &cmd) {
             beginUpload(size, crc, cmd.substring(sp2 + 1));
         }
     } else if (cmd == "resume" || cmd.startsWith("resume ")) {
-        if (cmd.indexOf(' ') > 0) {
-            resumePromptOn = cmd.endsWith("on");
-            saveFlag("rprompt", resumePromptOn);
-            if (resumeSw) {
-                if (resumePromptOn) lv_obj_add_state(resumeSw, LV_STATE_CHECKED);
-                else lv_obj_clear_state(resumeSw, LV_STATE_CHECKED);
+        if (resumeDlg && cmd.startsWith("resume ")) {
+            int k = cmd.substring(7).toInt();
+            if (k == 0 && resumeStartBtn) {
+                lv_event_send(resumeStartBtn, LV_EVENT_CLICKED, NULL);
+                Serial.println("resume: start over clicked");
+            } else if (k == 1 && resumeGoBtn) {
+                lv_event_send(resumeGoBtn, LV_EVENT_CLICKED, NULL);
+                Serial.println("resume: resume clicked");
+            } else if (k == 2) {
+                lv_event_send(resumeDlg, LV_EVENT_CLICKED, NULL);
+                Serial.printf("resume: backdrop clicked -> open=%d\n", (int)(resumeDlg != nullptr));
             }
+        } else {
+            if (cmd.indexOf(' ') > 0) {
+                resumePromptOn = cmd.endsWith("on");
+                saveFlag("rprompt", resumePromptOn);
+                if (resumeSw) {
+                    if (resumePromptOn) lv_obj_add_state(resumeSw, LV_STATE_CHECKED);
+                    else lv_obj_clear_state(resumeSw, LV_STATE_CHECKED);
+                }
+            }
+            Serial.printf("resume prompt: %s\n", resumePromptOn ? "on" : "off");
         }
-        Serial.printf("resume prompt: %s\n", resumePromptOn ? "on" : "off");
     } else if (cmd.startsWith("get ")) {
         int i = cmd.substring(4).toInt();
         if (i < 0 || i >= fileCount) {
@@ -3133,20 +3152,6 @@ static void handleCommand(const String &cmd) {
     } else if (cmd == "quit" && inPlayer) {
         exitPlayer();
         Serial.println("quit -> library");
-    } else if (cmd.startsWith("resume ") && resumeDlg) {
-        // bench access to the resume dialog: 0 = start over, 1 = resume,
-        // 2 = tap the dimmed backdrop (cancel)
-        int k = cmd.substring(7).toInt();
-        if (k == 0 && resumeStartBtn) {
-            lv_event_send(resumeStartBtn, LV_EVENT_CLICKED, NULL);
-            Serial.println("resume: start over clicked");
-        } else if (k == 1 && resumeGoBtn) {
-            lv_event_send(resumeGoBtn, LV_EVENT_CLICKED, NULL);
-            Serial.println("resume: resume clicked");
-        } else if (k == 2) {
-            lv_event_send(resumeDlg, LV_EVENT_CLICKED, NULL);
-            Serial.printf("resume: backdrop clicked -> open=%d\n", (int)(resumeDlg != nullptr));
-        }
     } else if (cmd.startsWith("play") && !inPlayer) {
         int n = 0;
         int sp = cmd.indexOf(' ');

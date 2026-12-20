@@ -16,13 +16,10 @@ static inline int16_t scale(int16_t s, uint8_t vol, bool boost) {
 }
 
 // =====================================================================
-//  32-bit mono, left slot, I2S0.
+//  16-bit stereo I2S0 output (L=R for mono sources).
 //
-//  This is the exact shape the working reference firmware uses on this
-//  board: 32-bit slot width with the sample left-aligned, mono, and the
-//  transmit channel on port 0. 16-bit slots on the S3 legacy driver
-//  produced a stream the MAX98357A did not decode (silence with no
-//  error), so the 16-bit PCM is widened to 32-bit here instead.
+//  8 DMA buffers x 512 stereo frames (~186 ms at 22050 Hz) balances
+//  glitch resistance against seek/pause latency on the MAX98357A.
 // =====================================================================
 bool AudioOut::begin(uint32_t sampleRate, uint8_t channels) {
     // already running at the right rate - keep the driver and its DMA alive
@@ -42,7 +39,11 @@ bool AudioOut::begin(uint32_t sampleRate, uint8_t channels) {
     cfg.channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT;
     cfg.communication_format = I2S_COMM_FORMAT_STAND_I2S;
     cfg.intr_alloc_flags = ESP_INTR_FLAG_LEVEL1;
+#if defined(BOARD_MINI_ST7735)
+    cfg.dma_buf_count = 6;      // 6 x 512 frames ~ 139 ms; lighter on classic ESP32 RAM
+#else
     cfg.dma_buf_count = 8;      // 8 x 512 frames ~ 186 ms: less latency and a
+#endif
     cfg.dma_buf_len = 512;      // shorter repeat if the ring ever runs dry
     cfg.use_apll = false;
     cfg.tx_desc_auto_clear = true;
@@ -201,8 +202,6 @@ void AudioOut::taskEntry(void *arg) {
 
 void AudioOut::taskLoop() {
     const size_t chunk = 1024;
-    uint8_t *buf = (uint8_t *)malloc(chunk);
-    if (!buf) { _taskDone = true; vTaskDelete(nullptr); return; }
 
     while (_running) {
         size_t len = 0;
@@ -220,7 +219,6 @@ void AudioOut::taskLoop() {
         }
         vRingbufferReturnItem(_ring, item);
     }
-    free(buf);
     _taskDone = true;
     vTaskDelete(nullptr);
 }

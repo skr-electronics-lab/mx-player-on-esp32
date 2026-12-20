@@ -119,6 +119,13 @@ void AviPlayer::close() {
     _pushing = false;
     if (_file) _file.close();
     if (_frameOffsets) { free(_frameOffsets); _frameOffsets = nullptr; }
+#if defined(BOARD_MINI_ST7735)
+    // Release frame/JPEG buffers on PSRAM-less ESP32 so library, uploads,
+    // and audio self-test have maximum contiguous heap.
+    if (_fb) { free(_fb); _fb = nullptr; }
+    if (_fb2) { free(_fb2); _fb2 = nullptr; }
+    if (_jpegBuf) { free(_jpegBuf); _jpegBuf = nullptr; }
+#endif
     _frameCount = 0;
     _open = false;
     _playing = false;
@@ -319,16 +326,30 @@ bool AviPlayer::buildIndex(uint32_t idx1Offset, uint32_t idx1Size) {
             _file.seek(base + firstOff);
             uint32_t probe = rd32(_file);
             if (probe == fourcc("00dc") || probe == fourcc("00db")) {
+                uint32_t allocCount = entries;
+#if defined(BOARD_MINI_ST7735)
+                // Count video chunks only so classic ESP32 (no PSRAM) doesn't
+                // waste half the index buffer on audio entries.
+                uint32_t vcount = 0;
+                _file.seek(idx1Offset);
+                for (uint32_t i = 0; i < entries; i++) {
+                    uint32_t ckid = rd32(_file);
+                    rd32(_file); rd32(_file); rd32(_file);
+                    if (ckid == fourcc("00dc") || ckid == fourcc("00db")) vcount++;
+                }
+                if (vcount == 0) return scanIndex();
+                allocCount = vcount;
+#endif
                 if (!_frameOffsets) {
-                    _frameOffsets = (uint32_t *)heap_caps_malloc(sizeof(uint32_t) * (entries + 1),
+                    _frameOffsets = (uint32_t *)heap_caps_malloc(sizeof(uint32_t) * (allocCount + 1),
                                                                  MALLOC_CAP_SPIRAM);
-                    if (!_frameOffsets) _frameOffsets = (uint32_t *)malloc(sizeof(uint32_t) * (entries + 1));
+                    if (!_frameOffsets) _frameOffsets = (uint32_t *)malloc(sizeof(uint32_t) * (allocCount + 1));
                 }
                 if (!_frameOffsets) { _error = "index alloc"; return false; }
 
                 _frameCount = 0;
                 _file.seek(idx1Offset);
-                for (uint32_t i = 0; i < entries && _frameCount < entries; i++) {
+                for (uint32_t i = 0; i < entries && _frameCount < allocCount; i++) {
                     uint32_t ckid = rd32(_file);
                     rd32(_file);
                     uint32_t off = rd32(_file);
@@ -439,7 +460,7 @@ bool AviPlayer::readChunk(bool withAudio) {
             return true;
         }
 
-        if (cid == fourcc("01wb") && withAudio && _audio && _info.audioRate) {
+        if (cid == fourcc("01wb") && withAudio && _audio && _audio->running() && _info.audioRate) {
             size_t room = _audio->freeBytes();
             if (csz > room) {
                 // not enough space: rewind and let the caller try again
@@ -502,12 +523,6 @@ void AviPlayer::pushFrame() {
         return;
     }
 
-    if (!_fb2) {
-        _fb2 = (uint16_t *)heap_caps_malloc((size_t)SCR_W * SCR_H * 2, MALLOC_CAP_SPIRAM);
-        if (!_fb2) _fb2 = (uint16_t *)malloc((size_t)SCR_W * SCR_H * 2);
-        if (!_fb2) return;
-    }
-
     int dw = (int)((float)w * _zoom + 0.5f);
     int dh = (int)((float)h * _zoom + 0.5f);
     if (dw < 1) dw = w;
@@ -517,6 +532,42 @@ void AviPlayer::pushFrame() {
 
     const uint32_t stepX = (uint32_t)(((uint64_t)w << 16) / (uint32_t)dw);
     const uint32_t stepY = (uint32_t)(((uint64_t)h << 16) / (uint32_t)dh);
+
+#if defined(BOARD_MINI_ST7735)
+    // Stream scaled rows through a tiny stack buffer instead of allocating a
+    // second 40 KB framebuffer on PSRAM-less classic ESP32.
+    uint16_t line[SCR_W];
+    _pushing = true;
+    _tft->startWrite();
+    _tft->setAddrWindow(0, 0, SCR_W, SCR_H);
+    for (int dy = 0; dy < SCR_H; dy++) {
+        int syi = dy - offY;
+        if (syi < 0 || syi >= dh) {
+            memset(line, 0, sizeof(line));
+            _tft->pushColors(line, SCR_W, false);
+            continue;
+        }
+        uint32_t sy = ((uint32_t)syi * stepY) >> 16;
+        if (sy >= (uint32_t)h) sy = h - 1;
+        const uint16_t *src = _fb + (size_t)sy * w;
+        int sxi = -offX;
+        for (int dx = 0; dx < SCR_W; dx++, sxi++) {
+            if (sxi < 0 || sxi >= dw) { line[dx] = 0; continue; }
+            uint32_t sx = ((uint32_t)sxi * stepX) >> 16;
+            if (sx >= (uint32_t)w) sx = w - 1;
+            line[dx] = src[sx];
+        }
+        _tft->pushColors(line, SCR_W, false);
+    }
+    _tft->endWrite();
+    _pushing = false;
+    return;
+#else
+    if (!_fb2) {
+        _fb2 = (uint16_t *)heap_caps_malloc((size_t)SCR_W * SCR_H * 2, MALLOC_CAP_SPIRAM);
+        if (!_fb2) _fb2 = (uint16_t *)malloc((size_t)SCR_W * SCR_H * 2);
+        if (!_fb2) return;
+    }
 
     for (int dy = 0; dy < SCR_H; dy++) {
         uint16_t *dst = _fb2 + (size_t)dy * SCR_W;
@@ -541,6 +592,7 @@ void AviPlayer::pushFrame() {
     _tft->pushImage(0, 0, SCR_W, SCR_H, _fb2);
     _tft->endWrite();
     _pushing = false;
+#endif
 }
 
 bool AviPlayer::step() {
@@ -577,9 +629,14 @@ bool AviPlayer::tick() {
     //  frame that is in the way is dropped when the ring gets low. Sound
     //  stays continuous; the picture loses frames instead.
     // -----------------------------------------------------------------
-    if (_audio && _info.audioRate) {
+    if (_audio && _audio->running() && _info.audioRate) {
+#if defined(BOARD_MINI_ST7735)
+        const size_t RING_TARGET = (AUDIO_RING_SIZE * 5) / 8;   // ~10 KB of 16 KB
+        const size_t RING_LOW    = AUDIO_RING_SIZE / 4;         // ~4 KB
+#else
         const size_t RING_TARGET = 18 * 1024;   // ~200 ms queued
         const size_t RING_LOW    = 8 * 1024;    // ~90 ms
+#endif
 
         int guard = 64;
         int drawn = 0;

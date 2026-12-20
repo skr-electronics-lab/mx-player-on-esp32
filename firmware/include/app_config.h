@@ -30,7 +30,7 @@
 
 // ---- microSD: the card slot on the 1.8" module shares the SPI bus ----
 #define PIN_SD_CS     5
-#define SD_SPI_HZ     4000000
+#define SD_SPI_HZ     2500000
 #define SD_SPI_HZ_MIN 1000000
 
 // ---- MAX98357A I2S output ----
@@ -58,8 +58,8 @@
 // ---- video / memory (no PSRAM on a classic ESP32) ----
 #define MAX_VIDEO_W     160
 #define MAX_VIDEO_H     128
-#define JPEG_BUF_SIZE   (32 * 1024)
-#define AUDIO_RING_SIZE (32 * 1024)
+#define JPEG_BUF_SIZE   (28 * 1024)
+#define AUDIO_RING_SIZE (16 * 1024)
 #define MAX_FILES       64
 
 #else   // ---- ESP32-S3 2.8" build (unchanged) ----

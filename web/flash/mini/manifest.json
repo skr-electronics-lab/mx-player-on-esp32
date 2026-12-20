@@ -1,28 +1,28 @@
 {
-    "app":  "MX Player",
-    "version":  "1.2.1",
-    "board":  "ESP32 mini 1.8 ST7735",
-    "built":  "2026-12-20 14:15",
-    "files":  [
-                  {
-                      "name":  "bootloader.bin",
-                      "size":  17536,
-                      "md5":  "70c9a76fcbc41d62b871521885c08342"
-                  },
-                  {
-                      "name":  "partitions.bin",
-                      "size":  3072,
-                      "md5":  "7559249c3ff7ce365c71e273cb4d0193"
-                  },
-                  {
-                      "name":  "otadata.bin",
-                      "size":  8192,
-                      "md5":  "84d04c9d6cc8ef35bf825d51a5277699"
-                  },
-                  {
-                      "name":  "firmware.bin",
-                      "size":  567616,
-                      "md5":  "15d7155fa144d80a80d5011424d79f4a"
-                  }
-              ]
+  "app": "MX Player",
+  "version": "1.2.1",
+  "board": "ESP32 mini 1.8 ST7735",
+  "built": "2026-12-20 18:09",
+  "files": [
+    {
+      "name": "bootloader.bin",
+      "size": 17536,
+      "md5": "70c9a76fcbc41d62b871521885c08342"
+    },
+    {
+      "name": "partitions.bin",
+      "size": 3072,
+      "md5": "7559249c3ff7ce365c71e273cb4d0193"
+    },
+    {
+      "name": "otadata.bin",
+      "size": 8192,
+      "md5": "84d04c9d6cc8ef35bf825d51a5277699"
+    },
+    {
+      "name": "firmware.bin",
+      "size": 673232,
+      "md5": "8a977b6eb4ae4a3d8a61bd68be71e7ee"
+    }
+  ]
 }

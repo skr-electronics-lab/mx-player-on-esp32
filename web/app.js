@@ -28,10 +28,15 @@ const state = {
   devFiles: [],
   uploading: false,
   fwOk: false,
+  connectedBoard: null,
 };
 
 // ---------------------------------------------------------------- helpers
-const kbFor = (q) => ({ 4: 11, 6: 7, 8: 5 }[q] || 7);
+const kbFor = (q) => {
+  const base = { 4: 11, 6: 7, 8: 5 }[q] || 7;
+  return state.w <= 160 ? Math.max(2, Math.round(base * 0.55)) : base;
+};
+const frameBudgetKb = () => (state.w <= 160 ? 32 : 96);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
 const fmtBytes = (b) => {
@@ -82,10 +87,10 @@ function parseTime(s) {
 let statusTimer = 0;
 function setStatus(text, kind = '') {
   $('statusText').textContent = text;
-  $('statusDot').className = 'dot' + (kind === 'busy' ? ' busy' : kind === 'err' ? ' err' : '');
+  $('statusDot').className = 'status-dot' + (kind === 'busy' ? ' busy' : kind === 'err' ? ' err' : '');
   clearTimeout(statusTimer);
   if (kind === 'busy') return;
-  statusTimer = setTimeout(() => { $('statusDot').className = 'dot'; }, 2500);
+  statusTimer = setTimeout(() => { $('statusDot').className = 'status-dot'; }, 2500);
 }
 
 function triggerDownload(blob, name) {
@@ -112,23 +117,36 @@ const ctx = canvas.getContext('2d');
 function fitCanvas() {
   const box = $('screen').getBoundingClientRect();
   if (!box.width || !box.height) return;
-  const s = Math.min(box.width / 320, box.height / 240);
-  canvas.style.width = Math.round(320 * s) + 'px';
-  canvas.style.height = Math.round(240 * s) + 'px';
+  const cw = state.w || 320;
+  const ch = state.h || 240;
+  if (canvas.width !== cw || canvas.height !== ch) {
+    canvas.width = cw;
+    canvas.height = ch;
+  }
+  const s = Math.min((box.width - 24) / cw, (box.height - 24) / ch);
+  canvas.style.width = Math.max(120, Math.round(cw * s)) + 'px';
+  canvas.style.height = Math.max(96, Math.round(ch * s)) + 'px';
 }
 new ResizeObserver(fitCanvas).observe($('screen'));
 
 function drawPreview() {
   const job = state.sel;
   if (!job || !video.videoWidth) return;
+  const cw = state.w || 320;
+  const ch = state.h || 240;
+  if (canvas.width !== cw || canvas.height !== ch) {
+    canvas.width = cw;
+    canvas.height = ch;
+    fitCanvas();
+  }
   const vw = video.videoWidth;
   const vh = video.videoHeight;
-  const scale = Math.min(320 / vw, 240 / vh);
+  const scale = Math.min(cw / vw, ch / vh);
   const dw = vw * scale;
   const dh = vh * scale;
   ctx.fillStyle = '#000';
-  ctx.fillRect(0, 0, 320, 240);
-  ctx.drawImage(video, (320 - dw) / 2, (240 - dh) / 2, dw, dh);
+  ctx.fillRect(0, 0, cw, ch);
+  ctx.drawImage(video, (cw - dw) / 2, (ch - dh) / 2, dw, dh);
   canvas.dataset.on = '1';
   $('screenEmpty').hidden = true;
 }
@@ -138,10 +156,17 @@ function drawPoster() {
   if (job && job.thumb && !video.videoWidth) {
     const img = new Image();
     img.onload = () => {
+      const cw = state.w || 320;
+      const ch = state.h || 240;
+      if (canvas.width !== cw || canvas.height !== ch) {
+        canvas.width = cw;
+        canvas.height = ch;
+        fitCanvas();
+      }
       ctx.fillStyle = '#000';
-      ctx.fillRect(0, 0, 320, 240);
-      const s = Math.min(320 / img.width, 240 / img.height);
-      ctx.drawImage(img, (320 - img.width * s) / 2, (240 - img.height * s) / 2, img.width * s, img.height * s);
+      ctx.fillRect(0, 0, cw, ch);
+      const s = Math.min(cw / img.width, ch / img.height);
+      ctx.drawImage(img, (cw - img.width * s) / 2, (ch - img.height * s) / 2, img.width * s, img.height * s);
       canvas.dataset.on = '1';
       $('screenEmpty').hidden = true;
     };
@@ -526,15 +551,22 @@ function sync() {
     : fmtBytes(total) + ' planned';
 
   const estKb = kbFor(state.q);
+  const capKb = frameBudgetKb();
   const kb = job && job.frameKb ? job.frameKb : estKb;
   $('budgetNow').textContent = (job && job.frameKb ? kb.toFixed(1) : kb) + ' KB';
-  $('budgetFill').style.width = Math.min(100, (kb / 96) * 100).toFixed(0) + '%';
-  $('budgetFill').style.background = kb > 96 ? 'var(--bad)' : '';
+  if ($('budgetCap')) $('budgetCap').textContent = '/ ' + capKb + ' KB';
+  $('budgetFill').style.width = Math.min(100, (kb / capKb) * 100).toFixed(0) + '%';
+  $('budgetFill').style.background = kb > capKb ? 'var(--bad)' : '';
   const perMin = state.fps * kb * 1024 * 60 + (state.audio ? 22050 * 2 * 60 : 0);
-  $('perMin').textContent = fmtBytes(perMin) + ' per minute';
-  $('budgetNote').textContent = state.fps + ' fps' + (kb > 96 ? ' · over budget' : '');
-  $('budgetNote').classList.toggle('over', kb > 96);
+  $('perMin').textContent = fmtBytes(perMin) + ' / min';
+  $('budgetNote').textContent = state.fps + ' fps' + (kb > capKb ? ' · over budget' : '');
+  $('budgetNote').classList.toggle('over', kb > capKb);
   $('gainOut').textContent = (state.gain > 0 ? '+' : '') + state.gain + ' dB';
+  syncGainSlider();
+  if ($('profileBadge')) $('profileBadge').textContent = state.w + 'x' + state.h;
+  updateFirmwareRows();
+  updateMatchBoardHint();
+  fitCanvas();
 
   if (job) {
     $('timeTotal').textContent = fmtTime(job.outT || job.duration);
@@ -885,22 +917,24 @@ async function captureClip(job) {
       }
     });
 
+    const cw = state.w || 320;
+    const ch = state.h || 240;
     const canvas = document.createElement('canvas');
-    canvas.width = 320;
-    canvas.height = 240;
+    canvas.width = cw;
+    canvas.height = ch;
     const ctx2 = canvas.getContext('2d');
 
     const draw = () => {
       if (!v.videoWidth || !v.videoHeight) return;
-      const s = Math.min(320 / v.videoWidth, 240 / v.videoHeight);
+      const s = Math.min(cw / v.videoWidth, ch / v.videoHeight);
       const dw = v.videoWidth * s, dh = v.videoHeight * s;
       ctx2.fillStyle = '#000';
-      ctx2.fillRect(0, 0, 320, 240);
-      ctx2.drawImage(v, (320 - dw) / 2, (240 - dh) / 2, dw, dh);
+      ctx2.fillRect(0, 0, cw, ch);
+      ctx2.drawImage(v, (cw - dw) / 2, (ch - dh) / 2, dw, dh);
     };
     const isBlank = () => {
       try {
-        const d = ctx2.getImageData(0, 0, 320, 240).data;
+        const d = ctx2.getImageData(0, 0, cw, ch).data;
         for (let i = 0; i < d.length; i += 4 * 61) {
           if (d[i] + d[i + 1] + d[i + 2] > 30) return false;
         }
@@ -1128,7 +1162,9 @@ async function convertAll() {
       if (check.thumb) job.thumb = check.thumb;
       job.out = job.blob.size;
       const dur = Math.max(0.2, job.outT - job.inT);
-      job.frameKb = job.blob.size / Math.max(1, dur * state.fps) / 1024;
+      const audioBytes = state.audio ? dur * 22050 * 2 : 0;
+      const videoBytes = Math.max(0, job.blob.size - audioBytes);
+      job.frameKb = videoBytes / Math.max(1, dur * state.fps) / 1024;
       job.status = 'done';
       job.progress = 100;
       made++;
@@ -1319,14 +1355,187 @@ $('btnLogClear').addEventListener('click', () => {
   devLogStarted = false;
 });
 
+function syncGainSlider() {
+  const el = $('gain');
+  if (!el) return;
+  el.style.setProperty('--attr-min', el.min || -12);
+  el.style.setProperty('--attr-max', el.max || 18);
+  el.style.setProperty('--control-value', el.value);
+}
+
+function updatePinSummary(key = null) {
+  const activeKey = key || state.diagramTab || (state.w <= 160 ? 'mini' : 's3');
+  const mini = activeKey === 'mini';
+  const box = $('pinSummary');
+  if (!box) return;
+  box.innerHTML = mini
+    ? '<div><span>TFT</span><b>CS 22 · DC 2 · RST 4 · BL 32</b></div>' +
+      '<div><span>SPI / SD</span><b>SCK 18 · MOSI 23 · MISO 19 · CS 5</b></div>' +
+      '<div><span>I2S Amp</span><b>BCLK 14 · LRC 21 · DIN 33</b></div>' +
+      '<div><span>EC11 Enc</span><b>CLK 25 · DT 26 · SW 27</b></div>'
+    : '<div><span>TFT</span><b>CS 15 · DC 4 · RST 5 · BL 6</b></div>' +
+      '<div><span>SPI</span><b>SCK 18 · MOSI 17 · MISO 16</b></div>' +
+      '<div><span>SD / Touch</span><b>SD CS 9 · T_CS 7 · IRQ 8</b></div>' +
+      '<div><span>I2S Amp</span><b>BCLK 39 · LRC 38 · DIN 40</b></div>';
+}
+
+function setDiagramTab(key) {
+  state.diagramTab = key === 'mini' ? 'mini' : 's3';
+  const isMini = state.diagramTab === 'mini';
+  document.querySelectorAll('#wiringTabs button').forEach((b) => {
+    const on = b.dataset.diagram === state.diagramTab;
+    b.classList.toggle('is-on', on);
+    b.setAttribute('aria-selected', on ? 'true' : 'false');
+  });
+  if ($('btnWiringS3')) $('btnWiringS3').hidden = isMini;
+  if ($('miniWiringSlot')) $('miniWiringSlot').hidden = !isMini;
+  updatePinSummary(state.diagramTab);
+}
+
+function updateFirmwareRows() {
+  const active = state.connectedBoard || (state.w <= 160 ? 'mini' : 's3');
+  document.querySelectorAll('#fwTargets .fw-row').forEach((row) => {
+    row.classList.toggle('active', row.dataset.board === active);
+  });
+  const tag = $('fwAutoTag');
+  if (tag) {
+    tag.textContent = state.connectedBoard
+      ? (state.connectedBoard === 'mini' ? 'Auto: Mini' : 'Auto: S3')
+      : 'Auto';
+  }
+}
+
+function applyDetectedBoard(key, sourceLabel) {
+  if (key !== 's3' && key !== 'mini') return;
+  state.connectedBoard = key;
+  const targetW = key === 'mini' ? 160 : 320;
+  const targetH = key === 'mini' ? 128 : 240;
+  if (state.w !== targetW || state.h !== targetH) {
+    setTargetSize(targetW, targetH);
+  }
+  setDiagramTab(key);
+  updateFirmwareRows();
+  if ($('autoHint')) {
+    $('autoHint').textContent = (sourceLabel ? sourceLabel + ' detected. ' : '') +
+      (key === 'mini'
+        ? 'Selected 1.8" ST7735 firmware, 160x128 output and Mini wiring.'
+        : 'Selected 2.8" ILI9341 firmware, 320x240 output and S3 wiring.');
+  }
+}
+
+function updateMatchBoardHint() {
+  const btn = $('btnMatchBoard');
+  const txt = $('matchBoardText');
+  if (!btn || !txt) return;
+  const b = state.connectedBoard;
+  const cur = state.w <= 160 ? 'mini' : 's3';
+  if (!b || b === cur) {
+    btn.hidden = true;
+    return;
+  }
+  btn.hidden = false;
+  txt.textContent = b === 'mini'
+    ? 'Board is 1.8" Mini — switch to 160×128'
+    : 'Board is 2.8" S3 — switch to 320×240';
+}
+
+function setTargetSize(w, h) {
+  state.w = w;
+  state.h = h;
+  document.querySelectorAll('.seg[data-field="size"] button').forEach((b) => {
+    b.classList.toggle('is-on', b.dataset.value === w + 'x' + h);
+  });
+  const hadDone = state.jobs.some((j) => j.status === 'done');
+  invalidateAll();
+  state.jobs.forEach((j) => {
+    if (j.status !== 'working') {
+      j.out = estimate(j);
+      renderRow(j);
+    }
+  });
+  save();
+  setDiagramTab(w <= 160 ? 'mini' : 's3');
+  sync();
+  if (state.sel) {
+    if (video.videoWidth) drawPreview();
+    else drawPoster();
+  }
+  if (hadDone) setStatus('Display changed — convert again');
+}
+
+function enableDialogLightDismiss(dlg) {
+  if (!dlg || 'closedBy' in HTMLDialogElement.prototype) return;
+  dlg.addEventListener('click', (event) => {
+    if (event.target !== dlg) return;
+    const rect = dlg.getBoundingClientRect();
+    const inside = (
+      rect.top <= event.clientY && event.clientY <= rect.top + rect.height &&
+      rect.left <= event.clientX && event.clientX <= rect.left + rect.width
+    );
+    if (!inside) dlg.close();
+  });
+}
+
 const wiringDialog = $('wiringDialog');
-$('btnWiring').addEventListener('click', () => {
+enableDialogLightDismiss(wiringDialog);
+function openWiringLightbox(src, title) {
+  if ($('wiringDialogImg')) $('wiringDialogImg').src = src;
+  if ($('wiringDialogTitle')) $('wiringDialogTitle').textContent = title;
   if (typeof wiringDialog.showModal === 'function') wiringDialog.showModal();
   else wiringDialog.setAttribute('open', '');
+}
+$('btnWiringS3')?.addEventListener('click', () => {
+  openWiringLightbox('assets/mx-player-wiring.webp', 'Wiring Diagram — 2.8" ESP32-S3');
+});
+$('btnWiringMini')?.addEventListener('click', () => {
+  openWiringLightbox('assets/mx-player-mini-wiring.webp', 'Wiring Diagram — 1.8" ESP32 Mini');
 });
 $('btnWiringClose').addEventListener('click', () => wiringDialog.close());
-wiringDialog.addEventListener('click', (e) => {
-  if (e.target === wiringDialog) wiringDialog.close();
+
+document.querySelectorAll('#wiringTabs button').forEach((btn) => {
+  btn.addEventListener('click', () => setDiagramTab(btn.dataset.diagram));
+});
+
+// Show mini wiring image only if it exists in web/assets/ (no broken-image icon)
+const miniImg = $('miniWiringImg');
+if (miniImg) {
+  miniImg.addEventListener('load', () => {
+    if ($('btnWiringMini')) $('btnWiringMini').hidden = false;
+    if ($('miniWiringPlaceholder')) $('miniWiringPlaceholder').hidden = true;
+  });
+  miniImg.addEventListener('error', () => {
+    if ($('btnWiringMini')) $('btnWiringMini').hidden = true;
+    if ($('miniWiringPlaceholder')) $('miniWiringPlaceholder').hidden = false;
+  });
+  if (miniImg.complete && miniImg.naturalWidth > 0) {
+    if ($('btnWiringMini')) $('btnWiringMini').hidden = false;
+    if ($('miniWiringPlaceholder')) $('miniWiringPlaceholder').hidden = true;
+  }
+}
+
+const confirmDialog = $('confirmDialog');
+enableDialogLightDismiss(confirmDialog);
+function askConfirm(title, text, okLabel = 'Delete') {
+  if (!confirmDialog || typeof confirmDialog.showModal !== 'function') {
+    return Promise.resolve(confirm(text));
+  }
+  $('confirmTitle').textContent = title;
+  $('confirmText').textContent = text;
+  $('confirmOkBtn').textContent = okLabel;
+  return new Promise((resolve) => {
+    const onClose = () => {
+      confirmDialog.removeEventListener('close', onClose);
+      resolve(confirmDialog.returnValue === 'ok');
+    };
+    confirmDialog.returnValue = 'cancel';
+    confirmDialog.addEventListener('close', onClose);
+    confirmDialog.showModal();
+  });
+}
+
+$('btnMatchBoard')?.addEventListener('click', () => {
+  if (state.connectedBoard === 'mini') setTargetSize(160, 128);
+  else if (state.connectedBoard === 's3') setTargetSize(320, 240);
 });
 
 const devTerminal = {
@@ -1390,18 +1599,23 @@ function fmtBuilt(s) {
 
 async function initFirmware() {
   try {
-    const [bins, miniBins, metaRes] = await Promise.all([
+    const [bins, miniBins, metaRes, miniMetaRes] = await Promise.all([
       loadFirmware('s3'),
       loadFirmware('mini').catch(() => null),
       fetch('flash/manifest.json', { cache: 'no-store' }).catch(() => null),
+      fetch('flash/mini/manifest.json', { cache: 'no-store' }).catch(() => null),
     ]);
     fwMeta = metaRes && metaRes.ok ? await metaRes.json() : null;
+    const miniMeta = miniMetaRes && miniMetaRes.ok ? await miniMetaRes.json() : null;
     const total = bins.reduce((a, b) => a + b.size, 0);
-    $('fwNote').textContent = fwMeta && fwMeta.version ? fwMeta.version : 'Ready';
+    if ($('fwNote')) $('fwNote').textContent = fwMeta && fwMeta.version ? fwMeta.version : 'Ready';
+    if ($('fwVerS3')) $('fwVerS3').textContent = fwMeta && fwMeta.version ? 'v' + fwMeta.version : 'ready';
+    if ($('fwVerMini')) $('fwVerMini').textContent = miniMeta && miniMeta.version ? 'v' + miniMeta.version : (miniBins ? 'ready' : 'missing');
+    updateFirmwareRows();
     state.fwReady = true;
     devLog('firmware ready · S3 ' + fmtBytes(total) + (miniBins ? ' · mini ' + fmtBytes(miniBins.reduce((a, b) => a + b.size, 0)) : ''), 'dim');
   } catch (err) {
-    $('fwNote').textContent = 'Missing';
+    if ($('fwNote')) $('fwNote').textContent = 'Missing';
     devLog('firmware: ' + err.message, 'err');
   }
 }
@@ -1443,8 +1657,11 @@ async function openBoard(preferGranted = true) {
       $('devChip').textContent = chip;
       $('devGrid').hidden = false;
       $('connPill').classList.add('on');
-      $('connPill').textContent = chip;
+      if ($('connPillText')) $('connPillText').textContent = chip;
       $('devPort').textContent = (USB[port.getInfo().usbVendorId] || 'USB') + ' · ' + baud;
+      const bkey = boardKeyForChip(chip);
+      if ($('devProfile')) $('devProfile').textContent = BOARDS[bkey].label;
+      applyDetectedBoard(bkey, chip);
       devLog('connected: ' + chip, 'ok');
 
       try {
@@ -1602,16 +1819,23 @@ function parseLs(lines) {
 
 function applyCard(info, files) {
   state.devFiles = files || [];
-  if (info) {
-    $('cardSize').textContent = info.capMB ? info.capMB + ' MB' : '—';
-    $('cardFree').textContent = info.capMB ? info.freeMB + ' MB' : '—';
-  }
   const on = link.open;
-  $('cardRows').hidden = !on;
+  if (info && $('cardFreeText')) {
+    const cap = info.capMB || 0;
+    const free = info.freeMB || 0;
+    const usedPct = cap > 0 ? Math.min(100, Math.max(0, Math.round(((cap - free) / cap) * 100))) : 0;
+    $('cardFreeText').textContent = cap ? free + ' MB free' : '—';
+    $('cardSizeText').textContent = cap ? cap + ' MB total' : '—';
+    $('cardMeterFill').style.width = usedPct + '%';
+  }
+  if ($('cardSummary')) $('cardSummary').hidden = !on;
+  if ($('cardCount')) {
+    const c = (files || []).length;
+    $('cardCount').textContent = c + (c === 1 ? ' video' : ' videos');
+  }
   $('devList').hidden = !on;
-  $('btnRefresh').hidden = !on;
-  $('cardState').textContent = (on ? 'Online' : 'Not connected') +
-    (files ? ' · ' + files.length + (files.length === 1 ? ' video' : ' videos') : '');
+  if ($('btnRefresh')) $('btnRefresh').disabled = !on;
+  $('cardState').textContent = on ? 'Online' : 'Offline';
   $('cardState').style.color = on ? 'var(--good)' : '';
   renderDevList(files || []);
 }
@@ -1655,22 +1879,27 @@ async function connectDevice(silent = false) {
       $('devPort').textContent = 'USB · ' + Math.round(link.baud / 1000) + 'k';
       $('devChip').textContent = p[1] || '—';
       $('devSize').textContent = p[2] ? p[2] + ' MB' : '—';
+      const detectedKey = (p[5] === 'mini' || !/ESP32-S3/i.test(p[1] || '')) ? 'mini' : 's3';
+      if ($('devProfile')) $('devProfile').textContent = BOARDS[detectedKey].label;
       $('devGrid').hidden = false;
-      $('fwNote').textContent = p[3] || '';
+      if ($('fwNote')) $('fwNote').textContent = p[3] || '';
       state.fwOk = verAtLeast(p[3] || '0', '1.2.1');
       if (!state.fwOk) {
         devLog('firmware ' + (p[3] || '?') + ' cannot verify USB uploads — flash 1.2.1', 'err');
       }
       $('connPill').classList.add('on');
-      $('connPill').textContent = (p[1] || 'Device linked');
+      if ($('connPillText')) $('connPillText').textContent = p[1] || 'Connected';
+      applyDetectedBoard(detectedKey, p[1] || 'Board');
     }
 
-    $('btnConnect').textContent = 'Disconnect';
+    const bc = $('btnConnect');
+    if (bc.querySelector('span')) bc.querySelector('span').textContent = 'Disconnect';
+    else bc.textContent = 'Disconnect';
     $('btnRefresh').disabled = false;
     devLog('device online: ' + files.length + ' video(s) on the card', 'ok');
     if (!silent) setStatus('Device connected · ' + files.length + ' video(s)');
   } catch (err) {
-    $('cardState').textContent = 'offline';
+    $('cardState').textContent = 'Offline';
     $('cardState').style.color = 'var(--bad)';
     devLog('connect failed: ' + ((err && err.message) || err), 'err');
     if (!silent) setStatus('Connect failed: ' + ((err && err.message) || err), 'err');
@@ -1684,20 +1913,26 @@ async function disconnectDevice() {
   await link.close();
   state.devFiles = [];
   state.fwOk = false;
-  $('btnConnect').textContent = 'Connect board';
-  $('btnRefresh').hidden = true;
+  state.connectedBoard = null;
+  const bc = $('btnConnect');
+  if (bc.querySelector('span')) bc.querySelector('span').textContent = 'Connect board';
+  else bc.textContent = 'Connect board';
   $('btnRefresh').disabled = true;
-  $('cardRows').hidden = true;
+  if ($('cardSummary')) $('cardSummary').hidden = true;
   $('devList').hidden = true;
-  $('cardState').textContent = 'Not connected';
+  $('cardState').textContent = 'Offline';
   $('cardState').style.color = '';
   $('connPill').classList.remove('on');
-  $('connPill').textContent = 'No device';
+  if ($('connPillText')) $('connPillText').textContent = 'No device';
   $('devGrid').hidden = true;
   $('devPort').textContent = '—';
   $('devChip').textContent = '—';
   $('devSize').textContent = '—';
-  $('fwNote').textContent = fwMeta && fwMeta.version ? fwMeta.version : '—';
+  if ($('devProfile')) $('devProfile').textContent = '—';
+  if ($('fwNote')) $('fwNote').textContent = fwMeta && fwMeta.version ? fwMeta.version : '—';
+  if ($('autoHint')) $('autoHint').textContent = 'Auto-selects firmware, screen size and wiring diagram from the connected board.';
+  updateFirmwareRows();
+  updateMatchBoardHint();
   renderDevList([]);
   sync();
   setStatus('Device disconnected');
@@ -1736,7 +1971,12 @@ async function playDeviceFile(idx) {
 async function deleteDeviceFile(idx) {
   if (!link.open) return;
   const f = state.devFiles.find((x) => x.idx === idx);
-  if (!confirm('Delete "' + (f ? f.name : 'this video') + '" from the card?')) return;
+  const okConfirm = await askConfirm(
+    'Delete video?',
+    'Remove "' + (f ? f.name : 'this video') + '" permanently from the microSD card?',
+    'Delete'
+  );
+  if (!okConfirm) return;
   try {
     await link.writeText('quit\n');
     await sleepMs(120);
@@ -1993,7 +2233,7 @@ document.querySelectorAll('.seg').forEach((seg) => {
     const v = Number(raw);
     if (f === 'size') {
       const [sw, sh] = raw.split('x').map(Number);
-      if (sw && sh) { state.w = sw; state.h = sh; }
+      if (sw && sh) { setTargetSize(sw, sh); return; }
     } else if (f === 'audio') state.audio = v === 1;
     else state[f] = v;
     const hadDone = state.jobs.some((j) => j.status === 'done');
@@ -2085,6 +2325,8 @@ function load() {
 // ---------------------------------------------------------------- boot
 
 load();
+state.diagramTab = state.w <= 160 ? 'mini' : 's3';
+setDiagramTab(state.diagramTab);
 sync();
 envCheck();
 setStatus('Loading converter…', 'busy');

@@ -224,12 +224,18 @@ bool AviThumb::render(File &f, const AviMeta &m, uint16_t *dst, int tw, int th) 
     size_t got = f.read(jpg, m.frameBytes);
     if (got < 64) { free(jpg); return false; }
 
-    // Decode at the highest scale that is still cheap. A quarter-scale IDCT
-    // is what made thumbnails look soft: 320x240 sources now decode fully
-    // and are decimated afterwards, so the tile is crisp.
+    // Decode at the highest scale that is still cheap. On PSRAM-less classic
+    // ESP32 (mini build), half-scale decode keeps thumbnail RAM tiny while
+    // staying sharper than the 40x28 mini tile.
     int opts = 0, div = 1;
+#if defined(BOARD_MINI_ST7735)
+    if (m.width >= tw * 2 || m.height >= th * 2) { opts = JPEG_SCALE_HALF;    div = 2; }
+    if (m.width > 480 || m.height > 360)         { opts = JPEG_SCALE_QUARTER; div = 4; }
+    if (m.width > 960 || m.height > 720)         { opts = JPEG_SCALE_EIGHTH;  div = 8; }
+#else
     if (m.width > 640 || m.height > 480)  { opts = JPEG_SCALE_HALF;    div = 2; }
     if (m.width > 1280 || m.height > 960) { opts = JPEG_SCALE_QUARTER; div = 4; }
+#endif
 
     int sw = (m.width + div - 1) / div;
     int sh = (m.height + div - 1) / div;
@@ -288,6 +294,7 @@ bool AviThumb::render(File &f, const AviMeta &m, uint16_t *dst, int tw, int th) 
 bool AviThumb::loadCache(const char *name, const AviMeta &m, uint16_t *dst, int tw, int th) {
     char path[64];
     cachePathFor(name, path, sizeof(path));
+    if (!SD.exists(path)) return false;
 
     File f = SD.open(path, FILE_READ);
     if (!f) return false;
