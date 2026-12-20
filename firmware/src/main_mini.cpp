@@ -364,6 +364,7 @@ static void scanCard() {
                 if (low.endsWith(".avi")) {
                     Clip c;
                     c.name = n;
+                    if (c.name.startsWith("/")) c.name = c.name.substring(1);
                     c.size = f.size();
                     AviMeta m;
                     File &rf = f;
@@ -375,6 +376,42 @@ static void scanCard() {
         f = root.openNextFile();
     }
     root.close();
+}
+
+// ---------------- serial link (Card panel) ----------------
+static String g_serLine;
+
+static void handleSerialLine(String line) {
+    line.trim();
+    if (!line.length()) return;
+    uint32_t cardMB = SD.cardSize() ? (uint32_t)(SD.cardSize() / (1024ULL * 1024ULL)) : 0;
+    if (line == "info") {
+        Serial.printf("INFO %s %u %s %u\n", ESP.getChipModel(),
+                      (unsigned)(ESP.getFlashChipSize() / (1024 * 1024)),
+                      APP_VERSION, (unsigned)cardMB);
+    } else if (line == "ls") {
+        uint64_t total = SD.totalBytes();
+        uint64_t used = SD.usedBytes();
+        uint32_t freeMB = (uint32_t)((total > used ? total - used : 0) / (1024ULL * 1024ULL));
+        Serial.printf("LS %d %u %u\n", (int)clips.size(), (unsigned)cardMB, (unsigned)freeMB);
+        for (int i = 0; i < (int)clips.size(); i++)
+            Serial.printf("F\t%d\t%u\t%s\n", i, (unsigned)clips[i].size, clips[i].name.c_str());
+        Serial.println("END");
+    } else if (line == "refresh") {
+        scanCard();
+        Serial.println("OK refresh");
+    }
+}
+
+static void pollSerial() {
+    while (Serial.available()) {
+        char c = (char)Serial.read();
+        if (c == '\n' || c == '\r') {
+            if (g_serLine.length()) { handleSerialLine(g_serLine); g_serLine = ""; }
+        } else if (g_serLine.length() < 96) {
+            g_serLine += c;
+        }
+    }
 }
 
 // ---------------- setup / loop ----------------
@@ -423,6 +460,7 @@ void setup() {
 }
 
 void loop() {
+    pollSerial();
     if (g_mode == M_PLAYER) {
         playerLoop();
         return;
