@@ -1388,7 +1388,7 @@ function setDiagramTab(key) {
     b.setAttribute('aria-selected', on ? 'true' : 'false');
   });
   if ($('btnWiringS3')) $('btnWiringS3').hidden = isMini;
-  if ($('miniWiringSlot')) $('miniWiringSlot').hidden = !isMini;
+  if ($('btnWiringMini')) $('btnWiringMini').hidden = !isMini;
   updatePinSummary(state.diagramTab);
 }
 
@@ -1488,30 +1488,14 @@ $('btnWiringS3')?.addEventListener('click', () => {
   openWiringLightbox('assets/mx-player-wiring.webp', 'Wiring Diagram — 2.8" ESP32-S3');
 });
 $('btnWiringMini')?.addEventListener('click', () => {
-  openWiringLightbox('assets/mx-player-mini-wiring.webp', 'Wiring Diagram — 1.8" ESP32 Mini');
+  const src = $('miniWiringImg')?.getAttribute('src') || 'assets/mx-player-wiring.webp';
+  openWiringLightbox(src, 'Wiring Diagram — 1.8" ESP32 Mini');
 });
 $('btnWiringClose').addEventListener('click', () => wiringDialog.close());
 
 document.querySelectorAll('#wiringTabs button').forEach((btn) => {
   btn.addEventListener('click', () => setDiagramTab(btn.dataset.diagram));
 });
-
-// Show mini wiring image only if it exists in web/assets/ (no broken-image icon)
-const miniImg = $('miniWiringImg');
-if (miniImg) {
-  miniImg.addEventListener('load', () => {
-    if ($('btnWiringMini')) $('btnWiringMini').hidden = false;
-    if ($('miniWiringPlaceholder')) $('miniWiringPlaceholder').hidden = true;
-  });
-  miniImg.addEventListener('error', () => {
-    if ($('btnWiringMini')) $('btnWiringMini').hidden = true;
-    if ($('miniWiringPlaceholder')) $('miniWiringPlaceholder').hidden = false;
-  });
-  if (miniImg.complete && miniImg.naturalWidth > 0) {
-    if ($('btnWiringMini')) $('btnWiringMini').hidden = false;
-    if ($('miniWiringPlaceholder')) $('miniWiringPlaceholder').hidden = true;
-  }
-}
 
 const confirmDialog = $('confirmDialog');
 enableDialogLightDismiss(confirmDialog);

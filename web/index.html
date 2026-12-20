@@ -338,19 +338,12 @@
             <span class="wiring-overlay">Open full size</span>
           </button>
 
-          <!-- Mini Diagram slot (automatically shows image if web/assets/mx-player-mini-wiring.webp is added) -->
-          <div id="miniWiringSlot" hidden>
-            <button type="button" class="wiring-thumb" id="btnWiringMini" hidden title="Open 1.8 inch ESP32 Mini wiring diagram">
-              <img id="miniWiringImg" src="assets/mx-player-mini-wiring.webp" loading="lazy" decoding="async"
-                   alt="Wiring diagram: ESP32 wired to a 1.8-inch ST7735 TFT, MAX98357A amplifier and EC11 rotary encoder">
-              <span class="wiring-overlay">Open full size</span>
-            </button>
-            <div class="wiring-placeholder" id="miniWiringPlaceholder">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="10" r="1.5"/><path d="M21 15l-5-5L5 19"/></svg>
-              <strong>1.8" ST7735 wiring diagram</strong>
-              <span>Place image at <code>web/assets/mx-player-mini-wiring.webp</code> to display it here.</span>
-            </div>
-          </div>
+          <!-- Mini Diagram (temporarily reuses 2.8" image until 1.8" diagram is ready) -->
+          <button type="button" class="wiring-thumb" id="btnWiringMini" hidden title="Open 1.8 inch ESP32 Mini wiring diagram">
+            <img id="miniWiringImg" src="assets/mx-player-wiring.webp" width="1800" height="1669" loading="lazy" decoding="async"
+                 alt="Placeholder wiring diagram for 1.8-inch ESP32 Mini build">
+            <span class="wiring-overlay">Open full size</span>
+          </button>
         </div>
       </div>
     </aside>
