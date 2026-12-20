@@ -59,7 +59,7 @@
 #define MAX_VIDEO_W     160
 #define MAX_VIDEO_H     128
 #define JPEG_BUF_SIZE   (28 * 1024)
-#define AUDIO_RING_SIZE (16 * 1024)
+#define AUDIO_RING_SIZE (12 * 1024)
 #define MAX_FILES       64
 
 #else   // ---- ESP32-S3 2.8" build (unchanged) ----

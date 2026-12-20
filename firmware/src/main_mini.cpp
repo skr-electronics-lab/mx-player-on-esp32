@@ -583,7 +583,34 @@ static void resetScreen() {
     lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
 }
 
+// Crisp 12x12 MX Player logo bitmap in FLASH (zero RAM cost).
+// Big-endian RGB565 for LV_COLOR_16_SWAP=1: white play wedge on #1E88E5 badge.
+#define _LP  0xC318u  // RC_PANEL  #1A1A1A (0x18C3 byte-swapped)
+#define _LA  0x5C1Cu  // RC_ACCENT #1E88E5 (0x1C5C byte-swapped)
+#define _LW  0xFFFFu  // white
+static const uint16_t mxLogoPx[12 * 12] = {
+    _LP,_LA,_LA,_LA,_LA,_LA,_LA,_LA,_LA,_LA,_LA,_LP,
+    _LA,_LA,_LA,_LA,_LA,_LA,_LA,_LA,_LA,_LA,_LA,_LA,
+    _LA,_LA,_LA,_LA,_LA,_LA,_LA,_LA,_LA,_LA,_LA,_LA,
+    _LA,_LA,_LA,_LA,_LW,_LW,_LA,_LA,_LA,_LA,_LA,_LA,
+    _LA,_LA,_LA,_LA,_LW,_LW,_LW,_LW,_LA,_LA,_LA,_LA,
+    _LA,_LA,_LA,_LA,_LW,_LW,_LW,_LW,_LW,_LA,_LA,_LA,
+    _LA,_LA,_LA,_LA,_LW,_LW,_LW,_LW,_LW,_LA,_LA,_LA,
+    _LA,_LA,_LA,_LA,_LW,_LW,_LW,_LW,_LA,_LA,_LA,_LA,
+    _LA,_LA,_LA,_LA,_LW,_LW,_LA,_LA,_LA,_LA,_LA,_LA,
+    _LA,_LA,_LA,_LA,_LA,_LA,_LA,_LA,_LA,_LA,_LA,_LA,
+    _LA,_LA,_LA,_LA,_LA,_LA,_LA,_LA,_LA,_LA,_LA,_LA,
+    _LP,_LA,_LA,_LA,_LA,_LA,_LA,_LA,_LA,_LA,_LA,_LP,
+};
+static const lv_img_dsc_t mxLogoDsc = {
+    { LV_IMG_CF_TRUE_COLOR, 0, 0, 12, 12 },
+    sizeof(mxLogoPx),
+    (const uint8_t *)mxLogoPx
+};
+static void initMxLogo() {}
+
 static void drawHeader(const char *title, const char *right) {
+    initMxLogo();
     lv_obj_t *bar = lv_obj_create(lv_scr_act());
     lv_obj_set_pos(bar, 0, 0);
     lv_obj_set_size(bar, SCR_W, M_HEAD_H);
@@ -596,17 +623,15 @@ static void drawHeader(const char *title, const char *right) {
     lv_obj_set_style_pad_all(bar, 0, 0);
     lv_obj_clear_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
 
-    // Mini blue brand mark
-    lv_obj_t *dot = lv_obj_create(bar);
-    lv_obj_set_pos(dot, 5, 5);
-    lv_obj_set_size(dot, 7, 7);
-    lv_obj_set_style_bg_color(dot, T_ACCENT, 0);
-    lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(dot, 0, 0);
-    lv_obj_set_style_radius(dot, 2, 0);
-    lv_obj_clear_flag(dot, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *logo = lv_img_create(bar);
+    lv_img_set_src(logo, &mxLogoDsc);
+    lv_obj_align(logo, LV_ALIGN_LEFT_MID, 5, 0);
 
-    mkLabel(bar, title, T_TEXT, &lv_font_montserrat_12, 16, 1);
+    lv_obj_t *tl = lv_label_create(bar);
+    lv_obj_set_style_text_color(tl, T_TEXT, 0);
+    lv_obj_set_style_text_font(tl, &lv_font_montserrat_12, 0);
+    lv_label_set_text(tl, title);
+    lv_obj_align(tl, LV_ALIGN_LEFT_MID, 21, 0);
 
     if (right && right[0]) {
         lv_obj_t *r = lv_label_create(bar);
@@ -641,12 +666,26 @@ static void drawFooter(const char *txt) {
 static void styleCard(lv_obj_t *obj, bool focused, bool editing = false) {
     lv_obj_set_style_bg_color(obj, focused ? T_SURFACE2 : T_SURFACE, 0);
     lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_color(obj, editing ? T_ACCENT : (focused ? T_ACCENT : T_LINE), 0);
-    lv_obj_set_style_border_side(obj, editing ? LV_BORDER_SIDE_FULL : (focused ? LV_BORDER_SIDE_LEFT : LV_BORDER_SIDE_FULL), 0);
-    lv_obj_set_style_border_width(obj, editing ? 1 : (focused ? 2 : 1), 0);
-    lv_obj_set_style_radius(obj, 4, 0);
+    lv_obj_set_style_border_color(obj, editing ? T_ACCENT : (focused ? lv_color_hex(0x3D4654) : T_LINE), 0);
+    lv_obj_set_style_border_side(obj, LV_BORDER_SIDE_FULL, 0);
+    lv_obj_set_style_border_width(obj, 1, 0);
+    lv_obj_set_style_radius(obj, 5, 0);
     lv_obj_set_style_pad_all(obj, 0, 0);
     lv_obj_clear_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
+
+    // Flat crisp focus bar pill (never bends around rounded card corners)
+    if (focused && !editing) {
+        lv_obj_t *bar = lv_obj_create(obj);
+        lv_obj_set_size(bar, 3, 1);
+        lv_obj_set_style_bg_color(bar, T_ACCENT, 0);
+        lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(bar, 0, 0);
+        lv_obj_set_style_radius(bar, 1, 0);
+        lv_obj_set_style_pad_all(bar, 0, 0);
+        lv_obj_clear_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_height(bar, lv_pct(68));
+        lv_obj_align(bar, LV_ALIGN_LEFT_MID, 1, 0);
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -737,6 +776,7 @@ static void buildLibrary() {
     const bool hasScroll = fileCount > M_ROWS;
     const int rowW = hasScroll ? (SCR_W - 10) : (SCR_W - 6);
     const int rowH = showHints ? M_ROW_H : 34;
+    const int cardH = rowH - 2;
     const int startY = showHints ? (M_HEAD_H + 3) : (M_HEAD_H + 4);
 
     for (int i = 0; i < M_ROWS && (g_top + i) < fileCount; i++) {
@@ -746,18 +786,20 @@ static void buildLibrary() {
 
         lv_obj_t *row = lv_obj_create(lv_scr_act());
         lv_obj_set_pos(row, 3, startY + i * rowH);
-        lv_obj_set_size(row, rowW, rowH - 2);
+        lv_obj_set_size(row, rowW, cardH);
         styleCard(row, active);
 
-        // Thumbnail well
+        // Thumbnail well with crisp spacing from focus bar & border
         lv_obj_t *well = lv_obj_create(row);
-        lv_obj_set_pos(well, 3, ((rowH - 2) - M_TH_H) / 2);
+        lv_obj_set_pos(well, 6, (cardH - M_TH_H) / 2 - 1);
         lv_obj_set_size(well, M_TH_W, M_TH_H);
         lv_obj_set_style_bg_color(well, T_BG, 0);
         lv_obj_set_style_bg_opa(well, LV_OPA_COVER, 0);
-        lv_obj_set_style_border_width(well, 0, 0);
-        lv_obj_set_style_radius(well, 2, 0);
+        lv_obj_set_style_border_color(well, T_LINE, 0);
+        lv_obj_set_style_border_width(well, 1, 0);
+        lv_obj_set_style_radius(well, 3, 0);
         lv_obj_set_style_pad_all(well, 0, 0);
+        lv_obj_set_style_clip_corner(well, true, 0);
         lv_obj_clear_flag(well, LV_OBJ_FLAG_SCROLLABLE);
 
         const lv_img_dsc_t *td = thumbForSlot(i, idx);
@@ -774,8 +816,8 @@ static void buildLibrary() {
         }
 
         // Title (scrolls only when selected)
-        int textX = M_TH_W + 7;
-        int textW = rowW - textX - 4;
+        int textX = 6 + M_TH_W + 6;
+        int textW = rowW - textX - 5;
         int titleY = showHints ? 1 : 3;
         int metaY  = showHints ? 15 : 18;
         lv_obj_t *nm = mkLabel(row, e.name.c_str(), T_TEXT, &lv_font_montserrat_12, textX, titleY);
@@ -984,17 +1026,18 @@ static void buildSettings() {
     static const char *TABS[4] = { "Pic", "Snd", "Play", "Sys" };
     drawHeader("Settings", g_setEdit ? "EDIT" : (g_setRow < 0 ? "TABS" : "ITEMS"));
 
-    // Tab strip
+    // Full-width symmetrical tab strip across 154 px (x=3..157)
+    const int tabW = 37, tabGap = 2;
     for (int t = 0; t < 4; t++) {
         bool sel = (t == g_setTab);
         bool focus = sel && (g_setRow < 0);
         lv_obj_t *b = lv_obj_create(lv_scr_act());
-        lv_obj_set_pos(b, 4 + t * 38, M_HEAD_H + 3);
-        lv_obj_set_size(b, 36, 15);
+        lv_obj_set_pos(b, 3 + t * (tabW + tabGap), M_HEAD_H + 3);
+        lv_obj_set_size(b, tabW, 16);
         lv_obj_set_style_bg_color(b, sel ? T_ACCENT : T_SURFACE, 0);
         lv_obj_set_style_border_color(b, focus ? T_TEXT : (sel ? T_ACCENT : T_LINE), 0);
-        lv_obj_set_style_border_width(b, focus ? 1 : 1, 0);
-        lv_obj_set_style_radius(b, 3, 0);
+        lv_obj_set_style_border_width(b, 1, 0);
+        lv_obj_set_style_radius(b, 4, 0);
         lv_obj_set_style_pad_all(b, 0, 0);
         lv_obj_clear_flag(b, LV_OBJ_FLAG_SCROLLABLE);
 
@@ -1008,7 +1051,9 @@ static void buildSettings() {
     int count = settingsRowCount(g_setTab);
     int top = 0;
     if (g_setRow >= 3) top = g_setRow - 2;
-    const int startY = M_HEAD_H + 22;
+    const int startY = M_HEAD_H + 23;
+    const int rowStep = showHints ? 24 : 27;
+    const int rowCardH = showHints ? 21 : 24;
 
     for (int vi = 0; vi < 3 && (top + vi) < count; vi++) {
         int r = top + vi;
@@ -1016,8 +1061,8 @@ static void buildSettings() {
         bool edit  = focus && g_setEdit;
 
         lv_obj_t *row = lv_obj_create(lv_scr_act());
-        lv_obj_set_pos(row, 4, startY + vi * 24);
-        lv_obj_set_size(row, SCR_W - 8, 21);
+        lv_obj_set_pos(row, 3, startY + vi * rowStep);
+        lv_obj_set_size(row, SCR_W - 6, rowCardH);
         styleCard(row, focus, edit);
 
         const char *k = "";
@@ -1062,12 +1107,16 @@ static void buildSettings() {
             }
         }
 
-        mkLabel(row, k, (g_setTab == 3 && r == 3) ? T_DANGER : T_TEXT, &lv_font_montserrat_10, 6, 4);
+        lv_obj_t *kl = lv_label_create(row);
+        lv_label_set_text(kl, k);
+        lv_obj_set_style_text_font(kl, &lv_font_montserrat_10, 0);
+        lv_obj_set_style_text_color(kl, (g_setTab == 3 && r == 3) ? T_DANGER : T_TEXT, 0);
+        lv_obj_align(kl, LV_ALIGN_LEFT_MID, 8, 0);
 
         if (pct >= 0) {
             lv_obj_t *bar = lv_bar_create(row);
             lv_obj_set_size(bar, 42, 4);
-            lv_obj_set_pos(bar, SCR_W - 8 - 76, 8);
+            lv_obj_align(bar, LV_ALIGN_RIGHT_MID, -34, 0);
             lv_bar_set_range(bar, 0, 100);
             lv_bar_set_value(bar, pct, LV_ANIM_OFF);
             lv_obj_set_style_bg_color(bar, T_BG, LV_PART_MAIN);
@@ -1079,7 +1128,7 @@ static void buildSettings() {
         lv_obj_set_style_text_font(vl, &lv_font_montserrat_10, 0);
         bool accentVal = edit || (strcmp(v, "ON") == 0);
         lv_obj_set_style_text_color(vl, (g_setTab == 3 && r == 3) ? T_DANGER : (accentVal ? T_ACCENT : T_SUB), 0);
-        lv_obj_align(vl, LV_ALIGN_RIGHT_MID, -6, 0);
+        lv_obj_align(vl, LV_ALIGN_RIGHT_MID, -7, 0);
     }
 
     if (g_setEdit)         drawFooter("Turn: Adjust | OK: Save");
@@ -1208,8 +1257,8 @@ static float zoomScaleFor(uint8_t idx) {
 static void drawMiniTitle() {
     const char *nm = (currentIndex >= 0 && currentIndex < fileCount)
                          ? files[currentIndex].name.c_str() : APP_NAME;
-    tft.setViewport(16, 0, 108, 17, false);
-    tft.fillRect(16, 0, 108, 17, RC_PANEL);
+    tft.setViewport(18, 0, 136, 17, false);
+    tft.fillRect(18, 0, 136, 17, RC_PANEL);
     tft.setTextDatum(ML_DATUM);
     tft.setTextColor(RC_TEXT, RC_PANEL);
     tft.drawString(nm, 18 - pTitleScroll, 9, 1);
@@ -1217,19 +1266,62 @@ static void drawMiniTitle() {
     tft.resetViewport();
 }
 
+// Crisp drawn geometric player icons (no ugly ASCII ">", "|<", "EX", "Z")
+static void mIconBack(int cx, int cy, uint16_t c) {
+    tft.drawLine(cx + 2, cy - 4, cx - 2, cy, c);
+    tft.drawLine(cx + 3, cy - 4, cx - 1, cy, c);
+    tft.drawLine(cx - 2, cy, cx + 2, cy + 4, c);
+    tft.drawLine(cx - 1, cy, cx + 3, cy + 4, c);
+}
+
+static void mIconPrev(int cx, int cy, uint16_t c) {
+    tft.fillRect(cx - 5, cy - 4, 2, 8, c);
+    tft.fillTriangle(cx + 4, cy - 4, cx + 4, cy + 4, cx - 2, cy, c);
+}
+
+static void mIconNext(int cx, int cy, uint16_t c) {
+    tft.fillRect(cx + 3, cy - 4, 2, 8, c);
+    tft.fillTriangle(cx - 4, cy - 4, cx - 4, cy + 4, cx + 2, cy, c);
+}
+
+static void mIconPlay(int cx, int cy, uint16_t c) {
+    tft.fillTriangle(cx - 3, cy - 5, cx - 3, cy + 5, cx + 5, cy, c);
+}
+
+static void mIconSeek(int cx, int cy, uint16_t c) {
+    tft.fillTriangle(cx - 1, cy - 3, cx - 1, cy + 3, cx - 5, cy, c);
+    tft.fillTriangle(cx + 1, cy - 3, cx + 1, cy + 3, cx + 5, cy, c);
+}
+
+static void mIconZoom(int cx, int cy, uint16_t c) {
+    // Four crisp corner brackets representing fit/fill/zoom
+    tft.drawFastHLine(cx - 4, cy - 3, 3, c);
+    tft.drawFastVLine(cx - 4, cy - 3, 3, c);
+    tft.drawFastHLine(cx + 2, cy - 3, 3, c);
+    tft.drawFastVLine(cx + 4, cy - 3, 3, c);
+    tft.drawFastHLine(cx - 4, cy + 3, 3, c);
+    tft.drawFastVLine(cx - 4, cy + 1, 3, c);
+    tft.drawFastHLine(cx + 2, cy + 3, 3, c);
+    tft.drawFastVLine(cx + 4, cy + 1, 3, c);
+}
+
+static void drawStatusPill(const char *txt) {
+    const int pw = 56, ph = 18;
+    const int px = (SCR_W - pw) / 2, py = 10;
+    tft.fillRoundRect(px, py, pw, ph, 5, RC_PANEL2);
+    tft.drawRoundRect(px, py, pw, ph, 5, RC_LINE);
+    tft.setTextDatum(MC_DATUM);
+    tft.setTextColor(RC_TEXT, RC_PANEL2);
+    tft.drawString(txt, SCR_W / 2, py + ph / 2, 1);
+    tft.setTextDatum(TL_DATUM);
+    pVolPillAt = millis() + 1000;
+}
+
 static void drawPlayerOverlay() {
-    // Top bar (0..17)
+    // Clean full-width top bar (no cramped corner FIT/FILL box)
     tft.fillRect(0, 0, SCR_W, 18, RC_PANEL);
     tft.drawFastHLine(0, 17, SCR_W, RC_LINE);
-    tft.setTextDatum(MC_DATUM);
-    tft.setTextColor(RC_TEXT, RC_PANEL);
-    tft.drawString("<", 8, 9, 1);
-
-    // Zoom pill
-    tft.fillRoundRect(126, 2, 31, 13, 3, RC_PANEL2);
-    tft.drawRoundRect(126, 2, 31, 13, 3, RC_LINE);
-    tft.setTextColor(RC_SUB, RC_PANEL2);
-    tft.drawString(zoomName(), 141, 8, 1);
+    mIconBack(9, 8, RC_TEXT);
 
     const char *nm = (currentIndex >= 0 && currentIndex < fileCount)
                          ? files[currentIndex].name.c_str() : APP_NAME;
@@ -1262,23 +1354,29 @@ static void drawPlayerOverlay() {
     tft.setTextDatum(MR_DATUM);
     tft.setTextColor(RC_SUB, RC_PANEL);
     tft.drawString(t2, SCR_W - 6, 100, 1);
+    tft.setTextDatum(TL_DATUM);
 
-    // Control strip (6 buttons across 154 px)
-    static const char *LBL[C_COUNT] = { "EX", "|<", ">", "<>", ">|", "Z" };
-    const int btnY = 107, btnH = 17, btnW = 24, gap = 2;
+    // Control strip (6 vector-icon buttons across 154 px, full symmetrical row)
+    const int btnY = 107, btnH = 18, btnW = 24, gap = 2;
     const int startX = 3;
-    tft.setTextDatum(MC_DATUM);
     for (int i = 0; i < C_COUNT; i++) {
         int x = startX + i * (btnW + gap);
+        int cx = x + btnW / 2;
+        int cy = btnY + btnH / 2;
         bool on = (!pScrubbing && pFocus == i);
         uint16_t bg = on ? RC_ACCENT : (i == C_PLAY ? RC_PANEL2 : RC_BG);
         uint16_t fg = on ? RC_BG : RC_TEXT;
         tft.fillRoundRect(x, btnY, btnW, btnH, 4, bg);
         tft.drawRoundRect(x, btnY, btnW, btnH, 4, on ? RC_ACCENT : RC_LINE);
-        tft.setTextColor(fg, bg);
-        tft.drawString(LBL[i], x + btnW / 2, btnY + btnH / 2, 1);
+        switch (i) {
+            case C_BACK: mIconBack(cx, cy, fg); break;
+            case C_PREV: mIconPrev(cx, cy, fg); break;
+            case C_PLAY: mIconPlay(cx + 1, cy, fg); break;
+            case C_SEEK: mIconSeek(cx, cy, fg); break;
+            case C_NEXT: mIconNext(cx, cy, fg); break;
+            case C_ZOOM: mIconZoom(cx, cy, fg); break;
+        }
     }
-    tft.setTextDatum(TL_DATUM);
 }
 
 static void drawPausedBadge() {
@@ -1357,6 +1455,9 @@ static void startVideo(int idx, float startAt = 0.0f) {
     // contiguous DRAM for audio ring buffer + DMA + video buffers.
     resetScreen();
 
+    // Start audio first on unfragmented DRAM so ring buffer + DMA always succeed.
+    bool audioOk = audio.begin(22050, 1);
+
     String path = "/" + files[idx].name;
     gLoopPhase = 5;
     bool opened = player.open(path.c_str());
@@ -1378,9 +1479,12 @@ static void startVideo(int idx, float startAt = 0.0f) {
         return;
     }
 
-    if (!audio.begin(player.audioRate() ? player.audioRate() : 22050,
-                     player.audioChannels() ? player.audioChannels() : 1)) {
-        Serial.println("audio init failed - continuing silent");
+    uint32_t wantRate = player.audioRate() ? player.audioRate() : 22050;
+    uint8_t wantCh = player.audioChannels() ? player.audioChannels() : 1;
+    if (!audioOk || wantRate != 22050 || wantCh != 1) {
+        if (!audio.begin(wantRate, wantCh)) {
+            Serial.println("audio init failed - continuing silent");
+        }
     }
     audio.flush();
     audio.setVolume(volume);
@@ -1481,8 +1585,14 @@ static void playerLoop() {
         hideOverlayPaused();
     }
 
+    if (pOverlay && pVolPillAt && (int32_t)(millis() - pVolPillAt) >= 0) {
+        pVolPillAt = 0;
+        player.redraw();
+        drawPlayerOverlay();
+    }
+
     // Marquee title inside paused overlay
-    if (pOverlay && pTitleW > 102 && (int32_t)(millis() - pTitleNext) >= 0) {
+    if (pOverlay && pTitleW > 132 && (int32_t)(millis() - pTitleNext) >= 0) {
         pTitleScroll += 2;
         if (pTitleScroll > pTitleW + 18) {
             pTitleScroll = 0;
@@ -1553,6 +1663,7 @@ static void playerLoop() {
                 player.setZoom(zoomScaleFor(zoomIdx));
                 player.redraw();
                 drawPlayerOverlay();
+                drawStatusPill(zoomName());
                 break;
         }
     }
