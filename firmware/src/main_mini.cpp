@@ -373,10 +373,16 @@ static void scanCard() {
 
 // ---------------- setup / loop ----------------
 static void initDisplay() {
+    // Backlight is a plain GPIO on the mini module (LED pin); it is off at
+    // reset, so the panel stays dark no matter what is drawn unless we
+    // drive it. Turn it on after the controller is initialised.
+    pinMode(PIN_TFT_BL, OUTPUT);
+    digitalWrite(PIN_TFT_BL, LOW);
     tft.init();
     tft.setRotation(1);
     tft.setSwapBytes(true);
     tft.fillScreen(RC_BG);
+    digitalWrite(PIN_TFT_BL, HIGH);
 }
 
 static void initLvgl() {
