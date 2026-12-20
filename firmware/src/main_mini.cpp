@@ -79,21 +79,41 @@ static bool btnPressed(Btn &b, bool edge = true) {
     return false;
 }
 
+// EC11 module (GND, +, SW, DT, CLK):
+//   +  -> 3V3, GND -> GND, CLK -> PIN_ENC_A, DT -> PIN_ENC_B, SW -> PIN_ENC_SW.
+// With MINI_ENCODER_ONLY there are no extra buttons: a short press is
+// Select, a press held >= 600 ms is Back/Menu.
+static uint8_t  swLast = 1;
+static uint32_t swAt = 0, swDownAt = 0;
+
 static void inputInit() {
-    pinMode(PIN_BTN_BACK, INPUT_PULLUP);
-    pinMode(PIN_BTN_PLAY, INPUT_PULLUP);
 #ifdef MINI_INPUT_ENCODER
     g_encoder = true;
     encoderInit();
     pinMode(PIN_ENC_SW, INPUT_PULLUP);
-    bSel.pin = PIN_ENC_SW;
-    bSel.last = false;
+    swLast = digitalRead(PIN_ENC_SW);
+#ifndef MINI_ENCODER_ONLY
+    pinMode(PIN_BTN_BACK, INPUT_PULLUP);
+    pinMode(PIN_BTN_PLAY, INPUT_PULLUP);
+#endif
 #else
     g_encoder = false;
     pinMode(PIN_BTN_UP, INPUT_PULLUP);
     pinMode(PIN_BTN_DOWN, INPUT_PULLUP);
     pinMode(PIN_BTN_SEL, INPUT_PULLUP);
+    pinMode(PIN_BTN_BACK, INPUT_PULLUP);
 #endif
+}
+
+// short press -> EV_SELECT, hold >= 600 ms -> EV_BACK
+static Ev pollEncoderSwitch() {
+    uint8_t raw = digitalRead(PIN_ENC_SW);
+    uint32_t ms = millis();
+    if (raw == swLast || ms - swAt < 25) return EV_NONE;
+    swAt = ms;
+    swLast = raw;
+    if (raw == LOW) { swDownAt = ms; return EV_NONE; }
+    return (ms - swDownAt >= 600) ? EV_BACK : EV_SELECT;
 }
 
 static Ev readEvent() {
@@ -101,13 +121,18 @@ static Ev readEvent() {
         int8_t s = encoderStep();
         if (s > 0) return EV_DOWN;
         if (s < 0) return EV_UP;
-    } else {
-        if (btnPressed(bUp)) return EV_UP;
-        if (btnPressed(bDown)) return EV_DOWN;
+        Ev ev = pollEncoderSwitch();
+        if (ev != EV_NONE) return ev;
+#ifndef MINI_ENCODER_ONLY
+        if (btnPressed(bBack)) return EV_BACK;
+        if (btnPressed(bPlay)) return EV_PLAY;
+#endif
+        return EV_NONE;
     }
-    if (btnPressed(bSel))  return EV_SELECT;
+    if (btnPressed(bUp)) return EV_UP;
+    if (btnPressed(bDown)) return EV_DOWN;
+    if (btnPressed(bSel)) return EV_SELECT;
     if (btnPressed(bBack)) return EV_BACK;
-    if (g_encoder && btnPressed(bPlay)) return EV_PLAY;
     return EV_NONE;
 }
 
@@ -220,7 +245,7 @@ static void buildLibrary() {
         snprintf(dur, sizeof(dur), "%lu:%02lu", (unsigned long)(s / 60), (unsigned long)(s % 60));
         mkLabel(row, dur, MX_SUB, &lv_font_montserrat_12, SCR_W - 8 - 32, 6);
     }
-    lv_obj_t *foot = mkLabel(lv_scr_act(), g_encoder ? "Turn: move   Press: play   Back: settings"
+    lv_obj_t *foot = mkLabel(lv_scr_act(), g_encoder ? "Turn: move  Press: play  Hold: settings"
                                                      : "Up/Down: move   Select: play", MX_SUB, &lv_font_montserrat_12, 6, SCR_H - FOOT_H2);
     lv_obj_set_style_text_font(foot, &lv_font_montserrat_12, 0);
 }
@@ -239,8 +264,7 @@ static void buildSettings() {
     lv_obj_t *vl = mkLabel(row, v, MX_ACCENT, &lv_font_montserrat_12, SCR_W - 46, 5);
     (void)vl;
     mkLabel(lv_scr_act(), g_encoder ? "Turn: volume   Press: back" : "Up/Down: volume   Select: back",
-            MX_SUB, &lv_font_montserrat_12, 6, SCR_H - FOOT_H2);
-}
+            MX_SUB, &lv_font_montserrat_12, 6, SCR_H - FOOT_H2);}
 
 // ---------------- player ----------------
 static void drawPlayerOverlay(bool paused) {

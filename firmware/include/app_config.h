@@ -41,8 +41,11 @@
 #define AUDIO_MAX_RATE 48000
 
 // ---- controls ----
-// Encoder build: A/B/push = 25/26/27, Back = 13, Play = 16
-// Button build : Up/Down/Select = 25/26/27, Back = 13
+// EC11 module (pins GND, +, SW, DT, CLK):
+//   + -> 3V3, GND -> GND, CLK -> PIN_ENC_A, DT -> PIN_ENC_B, SW -> PIN_ENC_SW
+// Encoder only: short press = Select, hold >= 600 ms = Back/Menu.
+// Optional extra buttons: Back = 13, Play = 16 (omit MINI_ENCODER_ONLY).
+// 3-button build: Up/Down/Select = 25/26/27, Back = 13.
 #define PIN_ENC_A     25
 #define PIN_ENC_B     26
 #define PIN_ENC_SW    27

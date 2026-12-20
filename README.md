@@ -153,11 +153,12 @@ pio run -e mini_st7735 --target upload
 | TFT SCK / SDA / CS / A0 / RESET / LED | 18 / 23 / 22 / 2 / 4 / 32 |
 | SD SCK / MOSI / MISO / CS | 18 / 23 / 19 / 5 |
 | MAX98357A BCLK / LRC / DIN | 14 / 21 / 33 |
-| Encoder A / B / push (or Up / Down / Select) | 25 / 26 / 27 |
-| Back / Play buttons | 13 / 16 |
+| EC11 encoder module CLK / DT / SW | 25 / 26 / 27 |
+| EC11 encoder module + / GND | 3V3 / GND |
+| Optional Back / Play buttons | 13 / 16 |
 
 - Output profile: **160x128**, 15 fps, Balanced. Pick **1.8" 160×128** in the web converter's Screen setting.
-- Controls: `MINI_INPUT_ENCODER=1` (default) uses the EC11 encoder plus Back and Play buttons. Remove that flag to use three buttons (Up/Down/Select).
+- Controls: `MINI_INPUT_ENCODER=1` + `MINI_ENCODER_ONLY=1` (default) uses the EC11 encoder alone — turn to move, press to select/play, hold 600 ms for Back/Menu. Drop `MINI_ENCODER_ONLY` to add Back/Play buttons; drop `MINI_INPUT_ENCODER` for three buttons (Up/Down/Select).
 - The 2.8" build is unchanged; `pio run` still targets it.
 
 | Setting | Value |
