@@ -42,7 +42,11 @@
 #if LV_MEM_CUSTOM == 0
     /*All five screens (splash/connecting/portal/main/settings) live at once, so
      *the pool is sized for the whole UI rather than a single active screen.*/
-    #define LV_MEM_SIZE (80U * 1024U)          /*[bytes]*/
+    #if defined(BOARD_MINI_ST7735)
+    #define LV_MEM_SIZE (48U * 1024U)
+#else
+    #define LV_MEM_SIZE (80U * 1024U)
+#endif
     #define LV_MEM_ADR 0
     #if LV_MEM_ADR == 0
         #undef LV_MEM_POOL_INCLUDE
@@ -332,3 +336,4 @@
 #endif /*LV_CONF_H*/
 
 #endif /*End of "Content enable"*/
+
