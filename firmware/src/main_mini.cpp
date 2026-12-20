@@ -292,9 +292,14 @@ static void drawPlayerOverlay(bool paused) {
 static void startPlayer(int idx) {
     const char *path = clips[idx].name.c_str();
     if (!player.open(path)) {
+        const char *err = player.error();
+        Serial.printf("play fail: %s -> %s\n", path, err);
         lv_obj_clean(lv_scr_act());
         drawHeader("Error");
-        mkLabel(lv_scr_act(), player.error(), MX_DANGER, &lv_font_montserrat_12, 6, 40);
+        const char *msg = strcmp(err, "unsupported frame size") == 0
+                              ? "Needs 160x128 AVI"
+                              : err;
+        mkLabel(lv_scr_act(), msg, MX_DANGER, &lv_font_montserrat_12, 6, 40);
         g_mode = M_LIBRARY;
         return;
     }
