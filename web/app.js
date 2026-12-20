@@ -150,7 +150,70 @@ function drawPoster() {
 }
 
 // ---------------------------------------------------------------- probe
+const isAvi = (name, type) => /\.avi$/i.test(name || '') || type === 'video/x-msvideo';
+
+function progressLogger({ message }) {
+  const m = /time=(\d+):(\d+):(\d+\.\d+)/.exec(message);
+  if (m && state.activeJob) {
+    const t = +m[1] * 3600 + +m[2] * 60 + parseFloat(m[3]);
+    const dur = Math.max(0.2, state.activeJob.outT - state.activeJob.inT);
+    state.activeJob.progress = Math.min(99, (t / dur) * 100);
+    paintProgress(state.activeJob);
+  }
+}
+
+// Chrome cannot decode AVI in a <video> element, so AVI inputs (for example
+// a 320x240 clip made for the 2.8" build that now needs 160x128) are probed
+// with ffmpeg: length, frame size, and one poster frame.
+async function probeAvi(file) {
+  try {
+    for (let i = 0; i < 80 && state.engine !== 'ready'; i++) await new Promise((r) => setTimeout(r, 250));
+    if (!state.ffmpeg || file.size > 120 * 1024 * 1024) return { duration: 0, w: 0, h: 0, thumb: null };
+    const ff = state.ffmpeg;
+    const tag = Math.random().toString(36).slice(2);
+    const inName = 'probe_' + tag + '.avi';
+    const outName = 'probe_' + tag + '.jpg';
+    const logs = [];
+    ff.setLogger(({ message }) => { logs.push(message); });
+    ff.FS('writeFile', inName, new Uint8Array(await file.arrayBuffer()));
+    try {
+      await ff.run('-i', inName, '-frames:v', '1', '-vf', 'scale=160:-1', '-q:v', '5', '-y', outName);
+    } catch (e) {}
+    let thumb = null;
+    try {
+      const img = ff.FS('readFile', outName);
+      const url = URL.createObjectURL(new Blob([img.buffer], { type: 'image/jpeg' }));
+      thumb = await new Promise((res) => {
+        const im = new Image();
+        im.onload = () => {
+          const c = document.createElement('canvas');
+          c.width = 112; c.height = 78;
+          const g = c.getContext('2d');
+          const s = Math.max(112 / im.width, 78 / im.height);
+          g.drawImage(im, (112 - im.width * s) / 2, (78 - im.height * s) / 2, im.width * s, im.height * s);
+          res(c.toDataURL('image/jpeg', 0.74));
+        };
+        im.onerror = () => res(null);
+        im.src = url;
+      });
+      URL.revokeObjectURL(url);
+      ff.FS('unlink', outName);
+    } catch (e) {}
+    try { ff.FS('unlink', inName); } catch (e) {}
+    ff.setLogger(progressLogger);
+    const text = logs.join('\n');
+    const dm = /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(text);
+    const duration = dm ? (+dm[1]) * 3600 + (+dm[2]) * 60 + parseFloat(dm[3]) : 0;
+    const vm = /Video:.*?(\d{2,4})x(\d{2,4})/.exec(text);
+    return { duration, w: vm ? +vm[1] : 0, h: vm ? +vm[2] : 0, thumb };
+  } catch (e) {
+    try { if (state.ffmpeg) state.ffmpeg.setLogger(progressLogger); } catch (e2) {}
+    return { duration: 0, w: 0, h: 0, thumb: null };
+  }
+}
+
 function probe(file) {
+  if (isAvi(file.name, file.type)) return probeAvi(file);
   return new Promise((resolve) => {
     const v = document.createElement('video');
     v.preload = 'metadata';
@@ -216,6 +279,7 @@ async function addFiles(list) {
       file,
       url: URL.createObjectURL(file),
       name: file.name,
+      avi: isAvi(file.name, file.type),
       outName: aviName(file.name),
       size: file.size,
       duration: 0, w: 0, h: 0, thumb: null,
@@ -274,9 +338,16 @@ function select(job) {
   if (state.sel === job) return;
   state.sel = job;
   video.pause();
-  video.src = job.url;
-  video.load();
-  $('btnPlay').disabled = false;
+  if (job.avi) {
+    // AVI cannot be played by the browser; show the ffmpeg poster instead.
+    video.removeAttribute('src');
+    try { video.load(); } catch (e) {}
+    $('btnPlay').disabled = true;
+  } else {
+    video.src = job.url;
+    video.load();
+    $('btnPlay').disabled = false;
+  }
   $('screenEmpty').hidden = true;
   canvas.dataset.on = '';
   drawPoster();
@@ -633,10 +704,10 @@ $('btnMute').addEventListener('click', () => {
 paintMute();
 
 $('btnPlay').addEventListener('click', () => {
-  if (!state.sel) return;
+  if (!state.sel || state.sel.avi) return;
   if (video.paused) {
     if (video.currentTime < state.sel.inT || video.currentTime >= state.sel.outT) video.currentTime = state.sel.inT;
-    video.play();
+    video.play().catch(() => {});
   } else {
     video.pause();
   }
@@ -674,15 +745,7 @@ async function ensureFFmpeg() {
 
   state.ffmpeg = FFmpeg.createFFmpeg({ log: true, corePath: core, wasmPath: wasm });
 
-  state.ffmpeg.setLogger(({ message }) => {
-    const m = /time=(\d+):(\d+):(\d+\.\d+)/.exec(message);
-    if (m && state.activeJob) {
-      const t = +m[1] * 3600 + +m[2] * 60 + parseFloat(m[3]);
-      const dur = Math.max(0.2, state.activeJob.outT - state.activeJob.inT);
-      state.activeJob.progress = Math.min(99, (t / dur) * 100);
-      paintProgress(state.activeJob);
-    }
-  });
+  state.ffmpeg.setLogger(progressLogger);
 
   await state.ffmpeg.load();
 }

@@ -400,6 +400,14 @@ static void handleSerialLine(String line) {
     } else if (line == "refresh") {
         scanCard();
         Serial.println("OK refresh");
+    } else if (line.startsWith("rm ")) {
+        int i = line.substring(3).toInt();
+        bool ok = false;
+        if (i >= 0 && i < (int)clips.size()) {
+            ok = SD.remove("/" + clips[i].name);
+            scanCard();
+        }
+        Serial.printf("OK rm %d %d\n", i, ok ? 1 : 0);
     }
 }
 

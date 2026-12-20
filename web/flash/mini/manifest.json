@@ -2,7 +2,7 @@
     "app":  "MX Player",
     "version":  "1.2.1",
     "board":  "ESP32 mini 1.8 ST7735",
-    "built":  "2026-12-20 14:05",
+    "built":  "2026-12-20 14:15",
     "files":  [
                   {
                       "name":  "bootloader.bin",
@@ -21,8 +21,8 @@
                   },
                   {
                       "name":  "firmware.bin",
-                      "size":  567216,
-                      "md5":  "d976db4e0b59b3c28ac67b3faaa577d2"
+                      "size":  567616,
+                      "md5":  "15d7155fa144d80a80d5011424d79f4a"
                   }
               ]
 }
