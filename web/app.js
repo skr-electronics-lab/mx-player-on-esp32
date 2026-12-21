@@ -16,6 +16,8 @@ const state = {
   gain: 6,
   w: 320,
   h: 240,
+  crop: true,
+  miniVariant: 'onboard',
   busy: false,
   cancel: false,
   phase: '',
@@ -141,7 +143,7 @@ function drawPreview() {
   }
   const vw = video.videoWidth;
   const vh = video.videoHeight;
-  const scale = Math.min(cw / vw, ch / vh);
+  const scale = state.crop ? Math.max(cw / vw, ch / vh) : Math.min(cw / vw, ch / vh);
   const dw = vw * scale;
   const dh = vh * scale;
   ctx.fillStyle = '#000';
@@ -165,7 +167,7 @@ function drawPoster() {
       }
       ctx.fillStyle = '#000';
       ctx.fillRect(0, 0, cw, ch);
-      const s = Math.min(cw / img.width, ch / img.height);
+      const s = state.crop ? Math.max(cw / img.width, ch / img.height) : Math.min(cw / img.width, ch / img.height);
       ctx.drawImage(img, (cw - img.width * s) / 2, (ch - img.height * s) / 2, img.width * s, img.height * s);
       canvas.dataset.on = '1';
       $('screenEmpty').hidden = true;
@@ -582,7 +584,12 @@ function sync() {
 
   const rangeEnd = job ? (job.outT || job.duration) : 0;
   $('previewTitle').textContent = job ? job.outName : 'Preview';
-  $('previewSpec').textContent = state.w + ' × ' + state.h + ' · ' + state.fps + ' fps';
+  $('previewSpec').textContent = state.w + ' x ' + state.h + ' · ' + state.fps + ' fps · ' + (state.crop ? 'Crop' : 'Fit');
+  if ($('cropHint')) {
+    $('cropHint').textContent = state.crop
+      ? 'Fills the entire screen with no black bars.'
+      : 'Keeps the full frame with black bars if needed.';
+  }
 
   if (job && job.duration) {
     if (document.activeElement !== $('trimIn')) $('trimIn').value = fmtTime(job.inT);
@@ -790,9 +797,11 @@ function argsFor(job, inName, outNameFs, alreadyTrimmed = false) {
   const a = src.slice();
   if (state.audio) a.push('-map', '0:a:0?');
 
-  a.push('-vf',
-    `scale=${state.w}:${state.h}:force_original_aspect_ratio=decrease:flags=lanczos,` +
-    `pad=${state.w}:${state.h}:(ow-iw)/2:(oh-ih)/2:color=black,format=yuvj420p`);
+  a.push('-vf', state.crop
+    ? `scale=${state.w}:${state.h}:force_original_aspect_ratio=increase:flags=lanczos,` +
+      `crop=${state.w}:${state.h},format=yuvj420p`
+    : `scale=${state.w}:${state.h}:force_original_aspect_ratio=decrease:flags=lanczos,` +
+      `pad=${state.w}:${state.h}:(ow-iw)/2:(oh-ih)/2:color=black,format=yuvj420p`);
   a.push('-c:v', 'mjpeg', '-q:v', String(state.q), '-r', String(state.fps), '-pix_fmt', 'yuvj420p');
 
   if (state.audio) {
@@ -817,8 +826,11 @@ function ffmpegCmd(job) {
     '-map 0:v:0',
     state.audio ? '-map 0:a:0?' : '',
   ];
-  parts.push('-vf "scale=' + state.w + ':' + state.h + ':force_original_aspect_ratio=decrease:flags=lanczos,' +
-    'pad=' + state.w + ':' + state.h + ':(ow-iw)/2:(oh-ih)/2:color=black,format=yuvj420p"');
+  parts.push(state.crop
+    ? '-vf "scale=' + state.w + ':' + state.h + ':force_original_aspect_ratio=increase:flags=lanczos,' +
+      'crop=' + state.w + ':' + state.h + ',format=yuvj420p"'
+    : '-vf "scale=' + state.w + ':' + state.h + ':force_original_aspect_ratio=decrease:flags=lanczos,' +
+      'pad=' + state.w + ':' + state.h + ':(ow-iw)/2:(oh-ih)/2:color=black,format=yuvj420p"');
   parts.push('-c:v mjpeg -q:v ' + state.q + ' -r ' + state.fps + ' -pix_fmt yuvj420p');
   if (state.audio) {
     parts.push('-c:a pcm_s16le -ar 22050 -ac 1');
@@ -926,7 +938,7 @@ async function captureClip(job) {
 
     const draw = () => {
       if (!v.videoWidth || !v.videoHeight) return;
-      const s = Math.min(cw / v.videoWidth, ch / v.videoHeight);
+      const s = state.crop ? Math.max(cw / v.videoWidth, ch / v.videoHeight) : Math.min(cw / v.videoWidth, ch / v.videoHeight);
       const dw = v.videoWidth * s, dh = v.videoHeight * s;
       ctx2.fillStyle = '#000';
       ctx2.fillRect(0, 0, cw, ch);
@@ -1379,6 +1391,29 @@ function updatePinSummary(key = null) {
       '<div><span>I2S Amp</span><b>BCLK 39 · LRC 38 · DIN 40</b></div>';
 }
 
+function setMiniVariant(variant) {
+  state.miniVariant = variant === 'external' ? 'external' : 'onboard';
+  const isExt = state.miniVariant === 'external';
+  document.querySelectorAll('#miniWiringVariants button').forEach((b) => {
+    const on = b.dataset.variant === state.miniVariant;
+    b.classList.toggle('is-on', on);
+    b.setAttribute('aria-selected', on ? 'true' : 'false');
+  });
+  const img = $('miniWiringImg');
+  if (img) {
+    img.src = isExt ? 'assets/mx-player-mini-wiring-ext.webp' : 'assets/mx-player-mini-wiring.webp';
+    img.alt = isExt
+      ? 'Wiring diagram: ESP32-WROOM-32 wired to a 1.8-inch ST7735 TFT, external microSD module, MAX98357A amplifier and EC11 rotary encoder'
+      : 'Wiring diagram: ESP32-WROOM-32 wired to a 1.8-inch ST7735 TFT with onboard microSD, MAX98357A amplifier and EC11 rotary encoder';
+  }
+  const hint = $('miniDiagramHint');
+  if (hint) {
+    hint.textContent = isExt
+      ? 'Uses the external blue microSD module (3.3 V). Leave TFT J4 pads open.'
+      : "Uses the display's onboard J4 microSD pads.";
+  }
+}
+
 function setDiagramTab(key) {
   state.diagramTab = key === 'mini' ? 'mini' : 's3';
   const isMini = state.diagramTab === 'mini';
@@ -1389,6 +1424,9 @@ function setDiagramTab(key) {
   });
   if ($('btnWiringS3')) $('btnWiringS3').hidden = isMini;
   if ($('btnWiringMini')) $('btnWiringMini').hidden = !isMini;
+  if ($('miniVariantRow')) $('miniVariantRow').hidden = !isMini;
+  if ($('miniDiagramHint')) $('miniDiagramHint').hidden = !isMini;
+  if (isMini) setMiniVariant(state.miniVariant);
   updatePinSummary(state.diagramTab);
 }
 
@@ -1488,13 +1526,19 @@ $('btnWiringS3')?.addEventListener('click', () => {
   openWiringLightbox('assets/mx-player-wiring.webp', 'Wiring Diagram — 2.8" ESP32-S3');
 });
 $('btnWiringMini')?.addEventListener('click', () => {
-  const src = $('miniWiringImg')?.getAttribute('src') || 'assets/mx-player-wiring.webp';
-  openWiringLightbox(src, 'Wiring Diagram — 1.8" ESP32 Mini');
+  const isExt = state.miniVariant === 'external';
+  const src = isExt ? 'assets/mx-player-mini-wiring-ext.webp' : 'assets/mx-player-mini-wiring.webp';
+  openWiringLightbox(src, isExt
+    ? 'Wiring Diagram — 1.8" ESP32 Mini (External microSD)'
+    : 'Wiring Diagram — 1.8" ESP32 Mini (Onboard microSD)');
 });
 $('btnWiringClose').addEventListener('click', () => wiringDialog.close());
 
 document.querySelectorAll('#wiringTabs button').forEach((btn) => {
   btn.addEventListener('click', () => setDiagramTab(btn.dataset.diagram));
+});
+document.querySelectorAll('#miniWiringVariants button').forEach((btn) => {
+  btn.addEventListener('click', () => setMiniVariant(btn.dataset.variant));
 });
 
 const confirmDialog = $('confirmDialog');
@@ -2219,6 +2263,7 @@ document.querySelectorAll('.seg').forEach((seg) => {
       const [sw, sh] = raw.split('x').map(Number);
       if (sw && sh) { setTargetSize(sw, sh); return; }
     } else if (f === 'audio') state.audio = v === 1;
+    else if (f === 'crop') state.crop = v === 1;
     else state[f] = v;
     const hadDone = state.jobs.some((j) => j.status === 'done');
     invalidateAll();
@@ -2229,6 +2274,10 @@ document.querySelectorAll('.seg').forEach((seg) => {
       }
     });
     sync();
+    if (f === 'crop' && state.sel) {
+      if (video.videoWidth) drawPreview();
+      else drawPoster();
+    }
     if (hadDone) setStatus('Settings changed — convert again');
     save();
   });
@@ -2282,6 +2331,7 @@ function save() {
       gain: state.gain,
       w: state.w,
       h: state.h,
+      crop: state.crop,
       zipName: $('zipName').value,
     }));
   } catch (e) {}
@@ -2295,12 +2345,14 @@ function load() {
     if (s.q) state.q = s.q;
     if (typeof s.audio === 'boolean') state.audio = s.audio;
     if (typeof s.gain === 'number') state.gain = s.gain;
+    if (typeof s.crop === 'boolean') state.crop = s.crop;
     if (s.w && s.h) { state.w = s.w; state.h = s.h; }
     if (s.zipName) $('zipName').value = s.zipName;
 
     document.querySelectorAll('.seg[data-field="fps"] button').forEach((b) => b.classList.toggle('is-on', Number(b.dataset.value) === state.fps));
     document.querySelectorAll('.seg[data-field="q"] button').forEach((b) => b.classList.toggle('is-on', Number(b.dataset.value) === state.q));
     document.querySelectorAll('.seg[data-field="audio"] button').forEach((b) => b.classList.toggle('is-on', (Number(b.dataset.value) === 1) === state.audio));
+    document.querySelectorAll('.seg[data-field="crop"] button').forEach((b) => b.classList.toggle('is-on', (Number(b.dataset.value) === 1) === state.crop));
     document.querySelectorAll('.seg[data-field="size"] button').forEach((b) => b.classList.toggle('is-on', b.dataset.value === state.w + 'x' + state.h));
     $('gain').value = state.gain;
   } catch (e) {}
