@@ -1,14 +1,20 @@
 # MX Player on ESP32
 
-### Pocket Movie Player
+### Pocket movie player for two boards
 
-A handheld MJPEG video player with sound for the ESP32-S3. It plays standard AVI files from a microSD card on a 2.8-inch 320x240 touchscreen, and includes a browser converter that prepares clips, flashes the board and uploads finished files over USB.
+A handheld MJPEG video player with sound, built on an ESP32. It plays standard AVI files from a microSD card and comes in two builds:
+
+- **2.8" build:** ESP32-S3, 320x240 ILI9341 touchscreen.
+- **1.8" build:** classic ESP32, 160x128 ST7735 screen, controlled with a rotary encoder or three push buttons.
+
+A browser converter prepares the clips, flashes the board and uploads finished videos over USB. No app to install, no cloud, no Wi-Fi.
 
 <div align="center">
 
 [![License: CC BY-NC-ND 4.0](https://img.shields.io/badge/License-CC%20BY--NC--ND%204.0-blue.svg)](LICENSE)
-[![Hardware: ESP32-S3](https://img.shields.io/badge/Hardware-ESP32--S3-red.svg)](https://www.espressif.com/)
-[![Display: ILI9341 320x240](https://img.shields.io/badge/Display-ILI9341%20320x240-purple.svg)](#wiring)
+[![Firmware 1.3.0](https://img.shields.io/badge/Firmware-1.3.0-2ea44f.svg)](#firmware-build)
+[![ESP32-S3 | ESP32](https://img.shields.io/badge/Hardware-ESP32--S3%20%7C%20ESP32-red.svg)](#hardware)
+[![Displays](https://img.shields.io/badge/Display-ILI9341%202.8%22%20%7C%20ST7735%201.8%22-purple.svg)](#wiring)
 [![Build: PlatformIO](https://img.shields.io/badge/Build-PlatformIO-orange.svg)](https://platformio.org/)
 [![Web converter](https://img.shields.io/badge/Web%20converter-Live-3b82f6.svg)](https://skr-electronics-lab.github.io/mx-player-on-esp32/)
 
@@ -16,7 +22,12 @@ A handheld MJPEG video player with sound for the ESP32-S3. It plays standard AVI
   <img src="assets/kofi_button.svg" alt="Support on Ko-fi" height="44">
 </a>
 
-![MX Player on ESP32 converter](assets/converter.png)
+<br><br>
+
+<img src="assets/mx-player-2-8-inch-breadboard.webp" alt="2.8-inch build: ESP32-S3 on a breadboard playing a cartoon on a 2.8-inch ILI9341 touchscreen, with microSD module, MAX98357A amplifier and speaker" width="62%">
+<img src="assets/mx-player-1-8-inch-breadboard.webp" alt="1.8-inch build: classic ESP32 on a breadboard with a 1.8-inch ST7735 screen showing the player controls, rotary encoder, microSD module, MAX98357A amplifier and speaker" width="21.5%">
+
+<sub>Left: 2.8" ESP32-S3 touch build. Right: 1.8" ESP32 build with the rotary encoder.</sub>
 
 </div>
 
@@ -25,6 +36,7 @@ A handheld MJPEG video player with sound for the ESP32-S3. It plays standard AVI
 ## Contents
 
 - [Overview](#overview)
+- [Which build?](#which-build)
 - [Features](#features)
 - [Hardware](#hardware)
 - [Wiring](#wiring)
@@ -46,49 +58,82 @@ A handheld MJPEG video player with sound for the ESP32-S3. It plays standard AVI
 
 The project has two parts:
 
-1. **Firmware** in `firmware/`: a thumbnail library, a full-screen AVI player with touch controls, gestures, audio and settings.
-2. **Web converter** in `web/`: a browser app that trims and converts any video to the player's format, flashes the firmware over Web Serial, and lists, plays, deletes and uploads files on the card.
+1. **Firmware** in `firmware/`: a thumbnail library, a full-screen AVI player, audio, settings, SD hot-plug and a USB upload receiver. One code base, three PlatformIO targets (2.8" touch, 1.8" encoder, 1.8" buttons).
+2. **Web converter** in `web/`: a browser app that crops, trims and converts any video to the player's format, flashes the firmware over Web Serial, and lists, plays, deletes and uploads files on the card.
 
 The converter is hosted at **[skr-electronics-lab.github.io/mx-player-on-esp32](https://skr-electronics-lab.github.io/mx-player-on-esp32/)**. It can also run from the `web/` folder on a local machine.
 
-There is no Wi-Fi in the firmware and no cloud service anywhere. Videos are stored as standard AVI files, not a custom container.
+![MX Player web converter: output settings for the 1.8-inch screen on the left, clip preview with trim bar in the middle, connected 1.8-inch ESP32 board with firmware list, microSD files and wiring diagram on the right](assets/converter.webp)
 
-The converter runs entirely in the browser with ffmpeg.wasm. Nothing is uploaded, and no backend processes the video.
+Everything runs locally. The converter uses ffmpeg.wasm in the browser, so the video never leaves the computer and no server processes it. Videos are stored as standard AVI files, not a custom container.
+
+---
+
+## Which build?
+
+| | 2.8" build | 1.8" build |
+|---|---|---|
+| Board | ESP32-S3 DevKitC-1 (N16R8) | Classic ESP32 DevKit (ESP32-WROOM-32) |
+| Screen | 2.8" ILI9341, 320x240 | 1.8" ST7735, 160x128 |
+| Control | Touchscreen + BOOT button | EC11 rotary encoder **or** 3 push buttons |
+| Video | 320x240, up to 96 KB per frame | 160x128, up to 28 KB per frame |
+| PlatformIO target | `esp32-s3-devkitc-1` | `mini_st7735` (encoder), `mini_buttons` (buttons) |
+| Converter setting | Display: **2.8" 320x240** | Display: **1.8" 160x128** |
+
+Both builds share the same card format, settings layout, upload protocol and web converter. The converter detects which board is connected and picks the matching firmware.
 
 ---
 
 ## Features
 
-### Player
+### Player (both builds)
 
-- **Thumbnail library** - first frame, duration, size and resolution for every clip, cached in `.mxplayer/thumbs/` on the card.
-- **Full-screen playback** at the clip's frame rate, drawn directly to the panel.
-- **Zoom** - FIT, FILL and 1.5x. FILL removes the letterbox bars from non-4:3 sources.
-- **Touch controls** - play/pause, previous/next, -10 s/+10 s, seek bar, back to library.
-- **Gestures** - left drag adjusts brightness, right drag adjusts volume, horizontal drag seeks.
-- **Double tap** - left/right jumps 10 seconds, middle pauses with the controls visible.
-- **Debounced touch input** - filters noise on the shared SPI bus.
-- **Loop and shuffle**, resume prompt, control lock.
-- **Settings pages** - Picture, Sound, Playback and System.
+- **Thumbnail library:** first frame, duration, size and resolution for every clip, cached on the card.
+- **Full-screen playback** at the clip's frame rate, with 22050 Hz mono audio.
+- **Zoom:** FIT, FILL and 1.5x. FILL removes the letterbox bars from non-matching sources.
+- **Loop and shuffle**, resume prompt, sort by A-Z, size or date.
+- **Settings pages:** Picture, Sound, Playback and System, stored in NVS.
 - **Audio boost** up to +4 dB for quiet clips.
-- **Scrolling titles** for long filenames.
-- **SD hot-plug** - remove or insert the card at any time; the library reloads on its own, no restart.
+- **SD hot-plug:** remove or insert the card at any time; the library reloads on its own, no restart.
+- **Self-tuning card speed:** if a read fails, the board drops the SPI clock one step, remounts and continues from the same position.
+- **USB uploads** straight to the card, with a receiving screen that shows the filename, progress, speed and result.
+
+### 2.8" touch build
+
+- **Touch controls:** play/pause, previous/next, -10 s/+10 s, seek bar, back to library.
+- **Gestures:** left drag for brightness, right drag for volume, horizontal drag to seek.
+- **Double tap:** left/right jumps 10 seconds, middle pauses with the controls visible.
+- **Debounced touch input** that filters noise on the shared SPI bus.
+- **Scrolling titles** for long filenames, control lock.
+
+### 1.8" build
+
+- **Two control styles** from one code base: EC11 rotary encoder, or Up / Down / OK push buttons with hold-to-repeat.
+- **Side control column** in the player: back, previous, play/pause, seek, next and zoom, with the elapsed and remaining time.
+- **Rotate 180:** flips the picture for the way your board is mounted. On by default; change it in Settings -> Pic.
+- **Full-width menus** and on-screen hints in the footer for the current control style.
 
 ### Web converter
 
 - **Local conversion** with ffmpeg.wasm; the source file never leaves the computer.
-- **Trim and batch** - drag the timeline handles or type In/Out times, convert several files at once.
-- **Large sources** - files over 700 MB are decoded and captured at 320x240 for the trimmed range instead of being loaded whole.
-- **Output check** - frames are read back from the finished AVI; a blank capture is rejected.
-- **Export** - Save AVI for one clip, ZIP for several. Export names are editable.
-- **Device link** - one persistent USB connection at 921600 baud: list, play and delete card videos; upload finished AVIs with CRC32 verification.
-- **Fast uploads** - with firmware 1.3.0+ the link switches to 2 Mbaud for the transfer when the USB bridge supports it, and falls back to 921600 automatically. The board writes 4-8 KB sector-aligned blocks and shows progress, speed and time left.
-- **Browser flashing** - esptool-js writes the bundled firmware images; MD5 verification is always enabled.
-- **Stop rendering** - cancels a capture or reloads the ffmpeg worker.
+- **Display profiles:** 2.8" 320x240 or 1.8" 160x128, with the right frame budget for each board.
+- **Smart framing:** Auto crop fills the screen, Fit keeps the whole picture. Drag the preview to reframe, scroll to zoom, double-click to reset.
+- **Black bar removal:** letterbox and pillarbox bars are detected per clip and cropped away, or kept if you prefer.
+- **Trim and batch:** drag the timeline handles or type In/Out times, convert several files at once.
+- **Frame rate, quality, audio:** 12-30 fps, Crisp / Balanced / Compact, 22050 Hz mono or mute, -12 to +18 dB gain.
+- **Large sources:** files over 700 MB are decoded only for the trimmed range instead of being loaded whole.
+- **Output check:** frames are read back from the finished AVI; a blank capture is rejected.
+- **Export:** Save AVI for one clip, ZIP for several. Export names are editable.
+- **Device panel:** firmware versions for all three builds, chip, flash size, card space, and the card's video list with play and delete.
+- **Fast, verified uploads:** every file is CRC32-checked by the board. The link switches to 2 Mbaud for transfers when the USB bridge supports it; if a transfer fails at that speed, the page retries it at 921600 and remembers that for the board.
+- **Browser flashing:** esptool-js writes the bundled images with MD5 verification. The board type is detected automatically.
+- **Wiring diagrams** for every build, right next to the device panel.
 
 ---
 
 ## Hardware
+
+### 2.8" build
 
 | Component | Specification |
 |---|---|
@@ -103,9 +148,23 @@ The converter runs entirely in the browser with ffmpeg.wasm. Nothing is uploaded
 
 The firmware targets the N16R8 module, but the partition table is 4 MB so the image also boots on smaller modules.
 
+### 1.8" build
+
+| Component | Specification |
+|---|---|
+| Microcontroller | ESP32 DevKit with ESP32-WROOM-32, 4 MB flash, no PSRAM needed |
+| Display | 1.8-inch ST7735, 160x128, SPI |
+| Audio | MAX98357A I2S mono amplifier |
+| Storage | separate microSD card module, SPI, FAT32 |
+| Input | EC11 rotary encoder module, **or** 3 push buttons |
+| Speaker | 4-8 ohm |
+| Power | USB 5 V |
+
 ---
 
 ## Wiring
+
+### 2.8" build
 
 | Signal | GPIO |
 |---|---|
@@ -120,37 +179,7 @@ The display, touch controller and microSD share one SPI bus with separate chip s
 
 ![Wiring diagram: ESP32-S3 dev board wired to a 2.8-inch TFT, microSD module, MAX98357A amplifier, speaker and 1000 µF capacitor](web/assets/mx-player-wiring.webp)
 
-**MAX98357A:** connect `VIN` and `SD` to **3.3 V**, not the devkit's 5 V pin. `SD` must be on the same rail as `VIN`; if it is tied low or left floating, the amplifier stays muted without an error.
-
-**microSD:** the firmware mounts the card at **4 MHz**. Higher rates mounted but failed after roughly 30 seconds of playback on the tested wiring. A faster card will not fix a marginal bus.
-
-**Self-tuning card speed (1.3.0+):** if a read fails during playback, the firmware drops the SPI clock one step, remounts and continues the clip from the same position. A step-down that was needed is stored in NVS, so it happens at most once per step. Settings -> Restore defaults clears it. This also makes it safe to try a higher `SD_SPI_HZ` in `app_config.h`: if the bus cannot hold it, the board backs off by itself.
-
----
-
-## Firmware build
-
-Requirements: PlatformIO with the Espressif 32 platform.
-
-```bash
-git clone https://github.com/skr-electronics-lab/mx-player-on-esp32.git
-cd mx-player-on-esp32/firmware
-
-pio run
-pio run --target upload
-pio run --target monitor
-```
-
-The serial monitor runs at 921600 baud.
-
-### Mini build: 1.8" ST7735 (ESP32-WROOM-32)
-
-A second platform target drives the 1.8" ST7735 128x160 module and a separate microSD module from a classic ESP32, no PSRAM and no touch. It comes in two builds, one per control style:
-
-```bash
-pio run -e mini_st7735 --target upload    # EC11 rotary encoder
-pio run -e mini_buttons --target upload   # 3 push buttons
-```
+### 1.8" build
 
 | Function | GPIO |
 |---|---|
@@ -160,25 +189,60 @@ pio run -e mini_buttons --target upload   # 3 push buttons
 | Encoder build: EC11 CLK / DT / SW | 25 / 26 / 27 |
 | Buttons build: Up / Down / OK (each to GND) | 25 / 26 / 27 |
 
-- Output profile: **160x128**, 15 fps, Balanced. Pick **1.8" 160×128** in the web converter's Screen setting.
-- Encoder: turn to move or change volume, press to select or play, hold for Back/Menu.
-- Buttons: Up/Down to move or change volume (hold to repeat), tap OK to select or play, hold OK for Back/Menu.
-- The web flasher has both builds; the Encoder / Buttons switch under Wiring picks the diagram and the firmware.
-- The 2.8" build is unchanged; `pio run` still targets it.
+The screen and the microSD module share one SPI bus. Use a separate microSD module; the SD slot on the back of some ST7735 boards is not used.
 
-| Setting | Value |
-|---|---|
-| Board | `esp32-s3-devkitc-1` |
-| Platform | `espressif32@6.7.0` |
-| Framework | Arduino |
-| Flash | 16 MB, QIO |
-| PSRAM | 8 MB, octal |
-| Partition table | `partitions.csv`, 4 MB total |
-| Application partition | 3 MB |
+<table>
+<tr>
+<td width="50%" align="center"><b>Push buttons</b> (<code>mini_buttons</code>)</td>
+<td width="50%" align="center"><b>Rotary encoder</b> (<code>mini_st7735</code>)</td>
+</tr>
+<tr>
+<td><img src="web/assets/mx-player-mini-wiring-buttons.webp" alt="Wiring diagram: classic ESP32 with a 1.8-inch ST7735 screen, microSD module, MAX98357A amplifier, speaker and three push buttons on GPIO 25, 26 and 27"></td>
+<td><img src="web/assets/mx-player-mini-wiring-encoder.webp" alt="Wiring diagram: classic ESP32 with a 1.8-inch ST7735 screen, microSD module, MAX98357A amplifier, speaker and an EC11 rotary encoder on GPIO 25, 26 and 27"></td>
+</tr>
+</table>
 
-Measured on the current build: 48% RAM, 23% flash.
+### Notes for both builds
 
-The browser flasher uses the prebuilt images in `web/flash/`. They are built from the firmware in this repository; after a firmware change, replace the four images from `firmware/.pio/build/esp32-s3-devkitc-1/` and update the version, sizes and MD5 hashes in `web/flash/manifest.json`.
+**MAX98357A:** connect `VIN` and `SD` to **3.3 V**, not the devkit's 5 V pin. `SD` must be on the same rail as `VIN`; if it is tied low or left floating, the amplifier stays muted without an error.
+
+**microSD:** the 2.8" build mounts the card at **4 MHz**, the 1.8" build at **2.5 MHz**. Higher rates mounted but failed after a while of playback on the tested wiring. A faster card will not fix a marginal bus.
+
+**Self-tuning card speed:** if a read fails during playback, the firmware drops the SPI clock one step, remounts and continues the clip from the same position. A step-down that was needed is stored in NVS, so it happens at most once per step. Settings -> Restore defaults clears it. This also makes it safe to try a higher `SD_SPI_HZ` in `app_config.h`: if the bus cannot hold it, the board backs off by itself.
+
+---
+
+## Firmware build
+
+The easiest way is the **browser flasher** in the [web converter](https://skr-electronics-lab.github.io/mx-player-on-esp32/): connect the board, check that the right build is selected under Firmware, and click **Flash firmware**. No toolchain needed.
+
+To build it yourself you need PlatformIO with the Espressif 32 platform.
+
+```bash
+git clone https://github.com/skr-electronics-lab/mx-player-on-esp32.git
+cd mx-player-on-esp32/firmware
+
+pio run -e esp32-s3-devkitc-1 --target upload   # 2.8" ESP32-S3 touch
+pio run -e mini_st7735 --target upload          # 1.8" ESP32, rotary encoder
+pio run -e mini_buttons --target upload         # 1.8" ESP32, 3 push buttons
+
+pio device monitor -b 921600
+```
+
+`pio run` with no `-e` builds all three. The serial monitor runs at 921600 baud.
+
+| Setting | 2.8" build | 1.8" builds |
+|---|---|---|
+| Board | `esp32-s3-devkitc-1` | `esp32dev` |
+| Platform | `espressif32@6.7.0` (Arduino core 2.0.16) | same |
+| Flash | 16 MB, QIO | 4 MB |
+| PSRAM | 8 MB, octal | not used |
+| Partition table | `partitions.csv`, 4 MB total, 3 MB app | same |
+| Source | `src/main.cpp` | `src/main_mini.cpp` |
+
+### Updating the browser flasher images
+
+The flasher uses the prebuilt images in `web/flash/` (2.8"), `web/flash/mini/` (1.8" encoder) and `web/flash/mini-buttons/` (1.8" buttons). After a firmware change, copy `bootloader.bin`, `partitions.bin` and `firmware.bin` from `firmware/.pio/build/<env>/` into the matching folder and update the version, sizes and MD5 hashes in its `manifest.json`.
 
 ---
 
@@ -188,7 +252,9 @@ The browser flasher uses the prebuilt images in `web/flash/`. They are built fro
 2. Copy `.avi` files to the **root** of the card.
 3. Insert the card and power the board.
 4. The library scans the card and builds thumbnails on first boot. Later boots reuse the cache.
-5. Tap a clip to play it. Long press a row to delete it.
+5. Pick a clip to play it: tap it on the 2.8" build, select it with the encoder or OK button on the 1.8" build.
+
+You can also skip the card reader: connect the board to the web converter and use **Send to card**.
 
 The firmware reads AVI headers only, plus the first frame for each thumbnail. It does not index the whole file at boot.
 
@@ -219,24 +285,29 @@ Use `127.0.0.1`, not `localhost`; the browser stores the serial permission for t
 
 1. **Add videos** - drop files anywhere, use the preview button, or use **Add videos** in the queue header.
 2. **Trim** - drag the timeline handles or type In/Out times.
-3. **Convert** - choose 12, 15, 20, 24 or 30 fps, quality and audio gain.
-4. **Save** - one finished clip shows **Save AVI**; two or more show **Download ZIP**.
-5. **Send to card** - with the board connected, uploads every finished AVI over USB.
+3. **Pick the display** - 2.8" 320x240 or 1.8" 160x128. With a board connected this follows the board.
+4. **Frame it** - Auto crop or Fit, remove or keep black bars, drag the preview to reframe and scroll to zoom.
+5. **Convert** - choose 12, 15, 20, 24 or 30 fps, quality and audio gain. The frame budget meter shows the size per frame against the board's limit.
+6. **Save** - one finished clip shows **Save AVI**; two or more show **Download ZIP**.
+7. **Send to card** - with the board connected, uploads every finished AVI over USB.
 
 | Control | Values |
 |---|---|
+| Display | 2.8" 320x240 / 1.8" 160x128 |
+| Framing | Auto crop / Fit, drag to reframe, scroll to zoom |
+| Black bars | Remove / Keep |
 | Frame rate | 12 / 15 / 20 / 24 / 30 fps |
 | Quality | Crisp / Balanced / Compact |
 | Audio | 22050 Hz mono, or mute |
 | Gain | -12 to +18 dB |
-| Output | MJPEG AVI, 320x240, PCM S16LE |
+| Output | MJPEG AVI at the display size, PCM S16LE |
 
 ### Flashing and the card
 
-- **Flash firmware** closes the card connection, writes the four images, resets the board and reconnects.
-- **Connect board** opens one serial port at 921600 and keeps it open for listing, playback, deletion and uploads.
-- Uploads are verified with CRC32 on the board. The receiving screen shows the filename, progress and result.
-- Firmware **1.2.1 or newer** is required for uploads because it acknowledges every 8 KB written, which prevents serial buffer overruns during SD writes.
+- **Connect board** opens one serial port at 921600 and keeps it open for listing, playback, deletion and uploads. The page reads the chip and firmware and selects the matching build (2.8", 1.8" encoder or 1.8" buttons).
+- **Flash firmware** closes the card connection, writes the four images for the selected build, resets the board and reconnects.
+- **Uploads** run at 2 Mbaud when the USB bridge supports it, and at 921600 otherwise. Every file is verified with CRC32 on the board, and the board's screen shows the filename, progress, speed and result.
+- Firmware **1.3.0** is recommended. Older firmware still accepts uploads at 921600.
 
 Close any PlatformIO or Arduino serial monitor before flashing or connecting.
 
@@ -244,7 +315,7 @@ Close any PlatformIO or Arduino serial monitor before flashing or connecting.
 
 ## Controls
 
-### Library
+### 2.8" build: library
 
 | Action | Result |
 |---|---|
@@ -253,7 +324,7 @@ Close any PlatformIO or Arduino serial monitor before flashing or connecting.
 | Sort chip | A-Z, size or date |
 | Gear icon | Open settings |
 
-### Player
+### 2.8" build: player
 
 | Control | Action |
 |---|---|
@@ -268,7 +339,7 @@ Close any PlatformIO or Arduino serial monitor before flashing or connecting.
 
 The overlay only exists while the decoder is paused. A running frame push repaints the entire 320x240 panel, so controls drawn over live video would be erased on the next frame.
 
-### Gestures
+### 2.8" build: gestures
 
 | Gesture | Action |
 |---|---|
@@ -278,16 +349,26 @@ The overlay only exists while the decoder is paused. A running frame push repain
 | Double tap left / right | -10 s / +10 s |
 | Double tap middle | Pause and keep the controls visible |
 
+### 1.8" build
+
+| Action | Encoder build | Buttons build |
+|---|---|---|
+| Move, change a value, volume | Turn | Up / Down (hold to repeat) |
+| Select, play, pause | Press | Tap OK |
+| Back, menu, exit | Hold (about half a second) | Hold OK |
+
+The footer at the bottom of each screen shows the controls for the current screen.
+
 ### Settings
 
-Four pages:
+Four pages, stored in NVS under the `mxplayer` namespace:
 
-- **Picture** - brightness, control hide timeout.
-- **Sound** - volume, +4 dB boost.
-- **Playback** - loop, shuffle, screen-off timer, resume prompt.
-- **System** - card usage, firmware version, restore defaults.
-
-Settings are stored in NVS under the `mxplayer` namespace.
+| Page | 2.8" build | 1.8" build |
+|---|---|---|
+| Picture | Brightness, control hide timeout | Brightness, hide bar, zoom, hints, **Rotate 180** |
+| Sound | Volume, +4 dB boost | Volume, +4 dB boost, audio test |
+| Playback | Loop, shuffle, screen-off timer, resume prompt | Loop, shuffle, resume prompt, screen off |
+| System | Card usage, firmware version, restore defaults | SD free, version, free RAM, restore defaults |
 
 ---
 
@@ -296,19 +377,20 @@ Settings are stored in NVS under the `mxplayer` namespace.
 | Property | Value |
 |---|---|
 | Container | AVI (RIFF) |
-| Video | MJPEG, up to 320x240 |
-| Frame size | 96 KB maximum |
+| Video | MJPEG, 320x240 (2.8") or 160x128 (1.8") |
+| Frame size | 96 KB maximum (2.8"), 28 KB maximum (1.8") |
 | Audio | PCM signed 16-bit little-endian, 22050 Hz mono |
 | Frame rate | 12-30 fps |
 | Card filesystem | FAT32 |
 
-A three-minute clip at 15 fps and balanced quality is typically 20-30 MB.
+A three-minute clip at 15 fps and Balanced quality is typically 20-30 MB on the 2.8" build. At 160x128 the same clip is a fraction of that.
 
 ---
 
 ## Performance notes
 
-- **microSD:** 4 MHz SPI is the stable rate on the tested wiring. 10 and 20 MHz mounted but failed under sustained playback.
+- **microSD:** 4 MHz SPI (2.8") and 2.5 MHz (1.8") are the stable rates on the tested wiring. 10 and 20 MHz mounted but failed under sustained playback.
+- **Uploads:** about 105-120 KB/s at 2 Mbaud and about 80 KB/s at 921600, measured with 4 MB files on the 1.8" board.
 - **Frame rate:** 15-20 fps measured on three-minute clips. 24 fps is the recommended ceiling at 4 MHz; 30 fps converts correctly but may drop frames on the device.
 - **Panel:** 40 MHz SPI.
 - **Audio:** I2S port 0, 16-bit stereo frames, 16 DMA buffers of 512 samples. The audio task writes from a 64 KB ring buffer.
@@ -322,7 +404,7 @@ A three-minute clip at 15 fps and balanced quality is typically 20-30 MB.
 mx-player-on-esp32/
   firmware/
     include/
-      app_config.h        pins, limits, version
+      app_config.h        pins, limits and version for each board
       theme.h             palette and geometry
       lv_conf.h           LVGL configuration
     lib/
@@ -331,7 +413,8 @@ mx-player-on-esp32/
       AudioOut/           I2S PCM output and ring buffer
       Uplink/             USB upload receiver, link speed, SD presence probe
     src/
-      main.cpp            library, settings and player UI
+      main.cpp            2.8" build: library, settings and player UI
+      main_mini.cpp       1.8" build: encoder and button UI
     platformio.ini
     partitions.csv
   web/
@@ -340,8 +423,8 @@ mx-player-on-esp32/
     app.js                queue, trim, ffmpeg, ZIP, esptool, device link
     zip.js                store-only ZIP writer
     coi-serviceworker.min.js
-    flash/                prebuilt images for the browser flasher
-    assets/               wiring diagram shown on the page
+    flash/                prebuilt images: 2.8" (root), mini/, mini-buttons/
+    assets/               wiring diagrams shown on the page
     vendor/               ffmpeg.wasm, esptool-js, crypto-js
   assets/                 README images
   .github/workflows/
@@ -356,27 +439,30 @@ mx-player-on-esp32/
 
 | Symptom | Check |
 |---|---|
-| `No SD card` | FAT32 card, CS on GPIO 9, MISO on GPIO 16 |
+| `No SD card` / `Insert SD card` | FAT32 card; 2.8": CS on GPIO 9, MISO on GPIO 16; 1.8": CS on GPIO 5, MISO on GPIO 19 |
 | `not an AVI file` | File must be RIFF/AVI, not an MP4 renamed to .avi |
-| `unsupported frame size` | Reconvert to 320x240 or smaller |
+| `unsupported frame size` | Reconvert with the right Display setting (320x240 or 160x128) |
 | No sound | MAX98357A `VIN` and `SD` both on 3.3 V; speaker on SPK+ / SPK- |
 | Wrong colours | `RGB565_BIG_ENDIAN` / `RGB565_LITTLE_ENDIAN` in `AviPlayer.cpp` |
 | Choppy playback | Lower quality or frame rate; keep the card at 4 MHz |
 | Touch pauses by itself | Check the touch debounce in `readTouch()`; verify the shared SPI wiring |
-| Upload stops partway | Flash firmware 1.2.1; it adds 8 KB acknowledgements and a timeout |
+| Upload stops partway | Flash firmware 1.3.0 and reload the converter page; it retries at 921600 if 2 Mbaud is unreliable |
 | Port busy | Close PlatformIO, Arduino or any other serial monitor |
 | Hosted converter stalls | Reload once so the COOP/COEP service worker can take control |
 | Local converter will not start | Serve `web/` over HTTP; do not open `index.html` directly |
 | Flash cannot sync | Hold BOOT while clicking Flash firmware |
+| 1.8" picture upside down | Settings -> Pic -> Rotate 180 |
+| 1.8" encoder turns the wrong way | Swap the CLK and DT wires |
+| 1.8" buttons do nothing | Flash the buttons build (`mini_buttons`); each button goes from its GPIO to GND |
 
 ---
 
 ## Repository topics
 
 ```text
-esp32, esp32-s3, video-player, mjpeg, avi, ili9341, xpt2046, lvgl,
-platformio, ffmpeg-wasm, web-serial, esptool, embedded, handheld,
-microsd, max98357a, cpp
+esp32, esp32-s3, video-player, mjpeg, avi, ili9341, st7735, xpt2046,
+rotary-encoder, lvgl, platformio, ffmpeg-wasm, web-serial, esptool,
+embedded, handheld, microsd, max98357a, cpp
 ```
 
 ---
