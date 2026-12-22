@@ -107,6 +107,10 @@ static bool     volDirty      = false;  // volume changed, NVS write pending
 static uint32_t lastActivity  = 0;
 static bool     screenAsleep  = false;
 static bool     pendingCardRecover = false;
+static bool     flip180       = true;   // screen turned 180 degrees (default: on)
+
+// Landscape either way round: 1 = normal, 3 = turned 180 degrees.
+static inline uint8_t screenRotation() { return flip180 ? 3 : 1; }
 
 static void loadSettings() {
     prefs.begin(NVS_NS, true);
@@ -122,6 +126,7 @@ static void loadSettings() {
     sortMode       = prefs.getUChar("sort", 0);
     zoomIdx        = prefs.getUChar("zoom", 0);
     showHints      = prefs.getBool("hints", true);
+    flip180        = prefs.getBool("flip", true);
     sdCapHz        = prefs.getUInt("sdhz", SD_SPI_HZ);
     prefs.end();
     if (sdCapHz > SD_SPI_HZ || sdCapHz < SD_SPI_HZ_MIN) sdCapHz = SD_SPI_HZ;
@@ -1081,8 +1086,8 @@ static void buildMenu() {
         bool on = (i == g_menuSel);
         bool dim = (i == 3 && fileCount == 0);
         lv_obj_t *row = lv_obj_create(lv_scr_act());
-        lv_obj_set_pos(row, 8, M_HEAD_H + 3 + i * 16);
-        lv_obj_set_size(row, SCR_W - 16, 14);
+        lv_obj_set_pos(row, 3, M_HEAD_H + 3 + i * 16);
+        lv_obj_set_size(row, SCR_W - 6, 14);
         styleCard(row, on);
         lv_obj_set_style_radius(row, 3, 0);
         mkLabel(row, items[i],
@@ -1173,7 +1178,7 @@ static bool deleteFileAt(int idx) {
 //  4-tab Settings screen (full parity with ESP32-S3 build)
 // ---------------------------------------------------------------------
 static int settingsRowCount(int tab) {
-    if (tab == 0) return 4;   // Brightness, Hide bar, Zoom, Hints
+    if (tab == 0) return 5;   // Brightness, Hide bar, Zoom, Hints, Rotate
     if (tab == 1) return 3;   // Volume, Boost, Chime
     if (tab == 2) return 4;   // Loop, Shuffle, Resume, Screen off
     return 4;                 // Card, Version, Heap, Reset
@@ -1255,7 +1260,8 @@ static void buildSettings() {
             if (r == 0) { k = "Brightness"; pct = (brightness * 100) / 255; snprintf(v, sizeof(v), "%d%%", pct); }
             else if (r == 1) { k = "Hide bar"; snprintf(v, sizeof(v), "%us", (unsigned)hideSec); }
             else if (r == 2) { k = "Zoom"; snprintf(v, sizeof(v), "%s", zoomName()); }
-            else { k = "Hints"; snprintf(v, sizeof(v), "%s", showHints ? "ON" : "OFF"); }
+            else if (r == 3) { k = "Hints"; snprintf(v, sizeof(v), "%s", showHints ? "ON" : "OFF"); }
+            else { k = "Rotate 180"; snprintf(v, sizeof(v), "%s", flip180 ? "ON" : "OFF"); }
         } else if (g_setTab == 1) {
             if (r == 0) { k = "Volume"; pct = volume; snprintf(v, sizeof(v), "%d%%", pct); }
             else if (r == 1) { k = "Boost +4dB"; snprintf(v, sizeof(v), "%s", boostOn ? "ON" : "OFF"); }
@@ -1322,12 +1328,16 @@ static void applyDefaults() {
     loopMode = false; shuffleOn = false; boostOn = false;
     resumePromptOn = true; hideSec = 10; sleepMin = 2; sleepOn = true;
     zoomIdx = 0; sortMode = 0; showHints = true;
+    bool rotChanged = !flip180;
+    flip180 = true;
     saveU8("bright", brightness); saveU8("vol", volume);
     saveBool("loop", loopMode);   saveBool("shuf", shuffleOn);
     saveBool("boost", boostOn);   saveBool("rprompt", resumePromptOn);
     saveU8("hide", hideSec);      saveU8("sleep", sleepMin);
     saveBool("son", sleepOn);     saveU8("zoom", zoomIdx);
     saveU8("sort", sortMode);     saveBool("hints", showHints);
+    saveBool("flip", flip180);
+    if (rotChanged) { tft.setRotation(screenRotation()); tft.fillScreen(RC_BG); lv_obj_invalidate(lv_scr_act()); }
     sdCapHz = SD_SPI_HZ;          // forget a learned SD speed cap too
     prefs.begin(NVS_NS, false);
     if (prefs.isKey("sdhz")) prefs.remove("sdhz");
@@ -1386,7 +1396,14 @@ static void handleSettingsEvent(Ev e) {
         if (g_setRow == 0) g_setEdit = true;
         else if (g_setRow == 1) { hideSec = (hideSec == 5) ? 10 : (hideSec == 10) ? 20 : 5; saveU8("hide", hideSec); }
         else if (g_setRow == 2) { zoomIdx = (uint8_t)((zoomIdx + 1) % 3); saveU8("zoom", zoomIdx); }
-        else { showHints = !showHints; saveBool("hints", showHints); }
+        else if (g_setRow == 3) { showHints = !showHints; saveBool("hints", showHints); }
+        else {
+            flip180 = !flip180;
+            saveBool("flip", flip180);
+            tft.setRotation(screenRotation());
+            tft.fillScreen(RC_BG);
+            lv_obj_invalidate(lv_scr_act());     // whole UI redraws the new way round
+        }
     } else if (g_setTab == 1) {
         if (g_setRow == 0) g_setEdit = true;
         else if (g_setRow == 1) { boostOn = !boostOn; audio.setBoost(boostOn); saveBool("boost", boostOn); }
@@ -2384,10 +2401,10 @@ static void handleCommand(const String &cmd) {
                       player.isOpen() ? "open" : "closed",
                       player.position(), player.duration(), player.measuredFps(),
                       zoomName(), (int)pOverlay, (int)pScrubbing, (int)g_mode);
-        Serial.printf("cfg: bright=%u vol=%u boost=%d loop=%d shuf=%d rprompt=%d hide=%us sleep=%d/%um sort=%s\n",
+        Serial.printf("cfg: bright=%u vol=%u boost=%d loop=%d shuf=%d rprompt=%d hide=%us sleep=%d/%um sort=%s rot=%u\n",
                       (unsigned)brightness, (unsigned)volume, (int)boostOn, (int)loopMode,
                       (int)shuffleOn, (int)resumePromptOn, (unsigned)hideSec,
-                      (int)sleepOn, (unsigned)sleepMin, sortName());
+                      (int)sleepOn, (unsigned)sleepMin, sortName(), (unsigned)screenRotation());
         Serial.printf("sd: %s %u kHz ioerr=%d heap=%u maxblk=%u encEdges=%lu\n",
                       sdReady ? "mounted" : "none",
                       (unsigned)(sdMountedHz / 1000), (int)player.ioError(),
@@ -2419,7 +2436,7 @@ static void initDisplay() {
     ledcWrite(0, 0);
 
     tft.init();
-    tft.setRotation(1);
+    tft.setRotation(screenRotation());
     tft.fillScreen(RC_BG);
     ledcWrite(0, brightness);
 }
