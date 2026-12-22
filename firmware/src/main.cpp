@@ -21,6 +21,7 @@
 #include "AviPlayer.h"
 #include "AudioOut.h"
 #include "AviThumb.h"
+#include "Uplink.h"
 
 // ---------------------------------------------------------------------
 //  hardware
@@ -31,6 +32,11 @@ static XPT2046_Touchscreen ts(PIN_TOUCH_CS);
 
 static AudioOut  audio;
 static AviPlayer player(&tft);
+static Uplink    uplink;
+static uint32_t  sdNextPoll = 0;     // next SD hot-plug probe
+static void uploadUiOpen(const String &name, uint32_t total);
+static void uploadUiUpdate(uint32_t got, uint32_t total, uint32_t bps);
+static void uploadUiDone(bool ok, const char *msg, const String &name, uint32_t size);
 static Preferences prefs;
 
 // ---------------------------------------------------------------------
@@ -108,7 +114,8 @@ static bool     screenAsleep = false;
 //  LVGL objects
 // ---------------------------------------------------------------------
 static lv_obj_t *scrSplash, *scrLibrary, *scrSettings, *scrMessage;
-static lv_obj_t *listBox, *countLabel, *freeLabel, *msgLabel, *msgSub;
+static lv_obj_t *listBox, *countLabel, *freeLabel, *msgLabel, *msgSub, *msgHint;
+static bool      msgNoCard = false;   // message screen is the hot-plug wait
 static lv_obj_t *brightSlider, *volSlider, *brightVal, *volVal;
 static lv_obj_t *loopSw, *shuffleSw, *boostSw, *resumeSw;
 static lv_obj_t *tabBtns[4], *tabLabels[4], *settingsPages[4];
@@ -125,6 +132,9 @@ static bool     locked = false;          // controls locked, taps ignored
 static bool     lockCardShown = false;
 static bool     pendingCardRecover = false;  // shown "card error", retry from loop()
 static uint32_t sdMountedHz = 0;             // speed the card actually mounted at
+static bool     sdReady = false;             // a card is mounted right now
+static uint32_t sdCapHz = SD_SPI_HZ;         // learned SD speed cap (NVS "sdhz")
+static uint64_t sdTotalB = 0, sdFreeB = 0;   // cached: f_getfree can be slow
 static bool     resumeAfter = true;   // the decoder should run when chrome hides
 
 
@@ -146,7 +156,9 @@ static void loadSettings() {
     sleepMin   = prefs.getUChar("sleep", 2);
     sleepOn    = prefs.getBool("son", true);
     sortMode   = prefs.getUChar("sort", 0);
+    sdCapHz    = prefs.getUInt("sdhz", SD_SPI_HZ);
     prefs.end();
+    if (sdCapHz > SD_SPI_HZ || sdCapHz < SD_SPI_HZ_MIN) sdCapHz = SD_SPI_HZ;
     if (hideSec != 5 && hideSec != 10 && hideSec != 20) hideSec = 10;
     if (sleepMin != 1 && sleepMin != 2 && sleepMin != 5 && sleepMin != 10) sleepMin = 2;
     if (sortMode > 2) sortMode = 0;
@@ -395,13 +407,16 @@ static void sortEntries() {
 static void scanLibrary() {
     fileCount = 0;
     for (int i = 0; i < MAX_FILES; i++) {
+        // free the old thumbnail: a rescan after every upload used to leak
+        // ~9.6 KB of PSRAM per clip until allocations started failing
+        if (files[i].thumb) { free(files[i].thumb); files[i].thumb = nullptr; }
         files[i].name = "";
         files[i].size = 0;
         files[i].mtime = 0;
         files[i].thumb = nullptr;
         memset(&files[i].dsc, 0, sizeof(lv_img_dsc_t));
     }
-    if (!SD.cardSize()) return;
+    if (!sdReady || !SD.cardSize()) return;
 
     File dir = SD.open("/");
     if (!dir) return;
@@ -430,6 +445,7 @@ static void scanLibrary() {
 // only costs real time the first time a file is seen.
 static void buildThumbs() {
     for (int i = 0; i < fileCount; i++) {
+        if (files[i].thumb) continue;
         uint16_t *buf = (uint16_t *)heap_caps_malloc((size_t)THUMB_W * THUMB_H * 2, MALLOC_CAP_SPIRAM);
         if (!buf) buf = (uint16_t *)malloc((size_t)THUMB_W * THUMB_H * 2);
         if (!buf) continue;
@@ -613,10 +629,8 @@ static void refreshLibrary() {
     lv_label_set_text(countLabel, buf);
 
     char gb[40];
-    uint64_t total = SD.totalBytes();
-    uint64_t used  = SD.usedBytes();
-    uint64_t freeB = total > used ? total - used : 0;
-    snprintf(gb, sizeof(gb), "%.1f GB free", freeB / (1024.0 * 1024.0 * 1024.0));
+    if (sdReady) snprintf(gb, sizeof(gb), "%.1f GB free", sdFreeB / (1024.0 * 1024.0 * 1024.0));
+    else snprintf(gb, sizeof(gb), "no card");
     lv_label_set_text(freeLabel, gb);
 
     if (fileCount == 0) {
@@ -721,7 +735,11 @@ static void refreshLibrary() {
 // ---------------------------------------------------------------------
 //  settings - four pages, no scrolling
 // ---------------------------------------------------------------------
+static void showNoCard();
+static bool sdReadyNow();
+
 static void backToLibraryCb(lv_event_t *e) {
+    if (!sdReadyNow()) { showNoCard(); return; }
     lv_scr_load(scrLibrary);
 }
 
@@ -869,6 +887,8 @@ static lv_obj_t *switchCard(lv_obj_t *parent, const char *sym, const char *title
     return switchCardH(parent, sym, title, outSw, 44);
 }
 
+static lv_obj_t *infoLast = nullptr;    // text label of the last infoCard
+
 static lv_obj_t *infoCard(lv_obj_t *parent, const char *sym, const char *text) {
     lv_obj_t *c = settingsCard(parent, 44);
 
@@ -877,7 +897,21 @@ static lv_obj_t *infoCard(lv_obj_t *parent, const char *sym, const char *text) {
 
     lv_obj_t *t = label(c, text, T_SUB, &lv_font_montserrat_12);
     lv_obj_set_pos(t, 48, 15);
+    infoLast = t;
     return c;
+}
+
+static lv_obj_t *storageLbl = nullptr;
+
+static void updateStorageLabel() {
+    if (!storageLbl) return;
+    char st[64];
+    if (sdReady)
+        snprintf(st, sizeof(st), "%.1f GB free of %.1f GB",
+                 sdFreeB / (1024.0 * 1024.0 * 1024.0), sdTotalB / (1024.0 * 1024.0 * 1024.0));
+    else
+        snprintf(st, sizeof(st), "No card inserted");
+    lv_label_set_text(storageLbl, st);
 }
 
 static void buildHideRow(lv_obj_t *parent) {
@@ -1053,6 +1087,11 @@ static void resetDefaultsCb(lv_event_t *e) {
     saveSetting("sleep", sleepMin);
     styleSleep(1);
 
+    sdCapHz = SD_SPI_HZ;          // forget a learned SD speed cap too
+    prefs.begin(NVS_NS, false);
+    if (prefs.isKey("sdhz")) prefs.remove("sdhz");
+    prefs.end();
+
     lv_obj_t *l = lv_obj_get_child(lv_event_get_target(e), 0);
     if (l) lv_label_set_text(l, "Defaults restored");
 }
@@ -1156,13 +1195,9 @@ static void buildSettings() {
     buildSleepRow(settingsPages[2]);
 
     // --- System ---
-    char st[64];
-    uint64_t total = SD.totalBytes();
-    uint64_t used  = SD.usedBytes();
-    uint64_t freeB = total > used ? total - used : 0;
-    snprintf(st, sizeof(st), "%.1f GB free of %.1f GB",
-             freeB / (1024.0 * 1024.0 * 1024.0), total / (1024.0 * 1024.0 * 1024.0));
-    infoCard(settingsPages[3], LV_SYMBOL_SD_CARD, st);
+    infoCard(settingsPages[3], LV_SYMBOL_SD_CARD, "");
+    storageLbl = infoLast;
+    updateStorageLabel();
     infoCard(settingsPages[3], LV_SYMBOL_VIDEO, APP_NAME "  " APP_VERSION);
 
     lv_obj_t *reset = settingsCard(settingsPages[3], 44);
@@ -1181,6 +1216,7 @@ static void buildSettings() {
 
 static void openSettingsCb(lv_event_t *e) {
     if (!scrSettings) return;
+    updateStorageLabel();
     lv_slider_set_value(brightSlider, brightness, LV_ANIM_OFF);
     lv_slider_set_value(volSlider, volume, LV_ANIM_OFF);
     updateBrightLabel();
@@ -1222,10 +1258,12 @@ static bool deleteFileAt(int idx) {
 
     String name = files[idx].name;
     String path = "/" + name;
+    uint32_t sz = files[idx].size;
     bool ok = SD.remove(path.c_str());
     Serial.printf("delete: %s -> %s\n", name.c_str(), ok ? "ok" : "failed");
 
     if (ok) {
+        sdFreeB += sz;
         AviThumb::removeCache(name.c_str());
         if (files[idx].thumb) { free(files[idx].thumb); files[idx].thumb = nullptr; }
 
@@ -1319,6 +1357,7 @@ static void rowLongCb(lv_event_t *e) {
 //  message screen
 // ---------------------------------------------------------------------
 static void msgBackCb(lv_event_t *e) {
+    if (msgNoCard) return;                 // the slot is watched; nothing to tap
     lv_scr_load(scrLibrary);
     // Coming back from "No SD card" / "Card read error": try the card again
     // so reseating it does not need a power cycle. Deferred to loop()
@@ -1346,13 +1385,26 @@ static void buildMessage() {
     lv_label_set_long_mode(msgSub, LV_LABEL_LONG_WRAP);
     lv_obj_align(msgSub, LV_ALIGN_CENTER, 0, 20);
 
-    lv_obj_t *hint = label(scrMessage, "Tap to continue", T_LINE, &lv_font_montserrat_12);
-    lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -22);
+    msgHint = label(scrMessage, "Tap to continue", T_SUB, &lv_font_montserrat_12);
+    lv_obj_align(msgHint, LV_ALIGN_BOTTOM_MID, 0, -22);
 }
 
 static void showMessage(const char *title, const char *detail) {
+    msgNoCard = false;
     lv_label_set_text(msgLabel, title);
     lv_label_set_text(msgSub, detail);
+    lv_label_set_text(msgHint, "Tap to continue");
+    lv_obj_align(msgHint, LV_ALIGN_BOTTOM_MID, 0, -22);
+    lv_scr_load(scrMessage);
+}
+
+// Hot-plug wait: loop() probes the slot and loads the library by itself.
+static void showNoCard() {
+    msgNoCard = true;
+    lv_label_set_text(msgLabel, LV_SYMBOL_SD_CARD "  Insert SD card");
+    lv_label_set_text(msgSub, "FAT32 card with .avi files in the root");
+    lv_label_set_text(msgHint, "Waiting for card - it loads automatically");
+    lv_obj_align(msgHint, LV_ALIGN_BOTTOM_MID, 0, -22);
     lv_scr_load(scrMessage);
 }
 
@@ -1559,7 +1611,9 @@ static void drawTopBar() {
 static void drawSeekArea(float pos) {
     const int bx = 8, bw = SCR_W - 16, by = SEEK_Y;
 
-    tft.fillRect(bx, by - 8, bw, 18, RC_PANEL);   // erase track + knob
+    // Erase the knob's whole travel (it overhangs the track ends by its
+    // radius) and the time row: shorter strings used to leave stale digits.
+    tft.fillRect(0, by - 9, SCR_W, BTN_Y - (by - 9), RC_PANEL);
     tft.fillRoundRect(bx, by, bw, 5, 2, RC_TRACK);
 
     float dur = player.duration();
@@ -1881,26 +1935,76 @@ static void zoomPctLabel(char *out, size_t n) {
 //  clip, remounts the card and rebuilds the library, so the next tap
 //  works without a power cycle.
 // ---------------------------------------------------------------------
-static bool mountSD() {
+static bool sdReadyNow() { return sdReady; }
+
+static void refreshSdSpace() {
+    if (!sdReady) { sdTotalB = sdFreeB = 0; return; }
+    sdTotalB = SD.totalBytes();
+    uint64_t used = SD.usedBytes();
+    sdFreeB = sdTotalB > used ? sdTotalB - used : 0;
+}
+
+// ---- SD speed ladder --------------------------------------------------
+// Highest rate first, then two steps, then the safe floor. A playback I/O
+// error steps the cap down one rung and stores it (NVS "sdhz"), so a bus
+// that cannot hold a rate glitches once, recovers, and never tries it again.
+static int sdRates(uint32_t *out) {
+    const uint32_t cand[4] = { SD_SPI_HZ, SD_SPI_HZ * 2 / 3, SD_SPI_HZ / 2, SD_SPI_HZ_MIN };
+    int n = 0;
+    uint32_t last = 0xFFFFFFFFu;
+    for (int i = 0; i < 4; i++) {
+        uint32_t c = cand[i] < SD_SPI_HZ_MIN ? SD_SPI_HZ_MIN : cand[i];
+        if (c > sdCapHz || c >= last) continue;
+        out[n++] = c;
+        last = c;
+    }
+    if (!n) out[n++] = SD_SPI_HZ_MIN;
+    return n;
+}
+
+static void sdStepDown(uint32_t fromHz) {
+    uint32_t r[4];
+    int n = sdRates(r);
+    for (int i = 0; i < n; i++) {
+        if (r[i] < fromHz) {
+            sdCapHz = r[i];
+            prefs.begin(NVS_NS, false);
+            prefs.putUInt("sdhz", sdCapHz);
+            prefs.end();
+            Serial.printf("sd: speed cap now %u kHz\n", (unsigned)(sdCapHz / 1000));
+            return;
+        }
+    }
+}
+
+// quiet = background hot-plug probe: one attempt, no log spam
+static bool mountSD(bool quiet = false) {
     pinMode(PIN_SD_CS, OUTPUT);
     digitalWrite(PIN_SD_CS, HIGH);
     pinMode(PIN_SPI_MISO, INPUT_PULLUP);
-    delay(20);
+    if (!quiet) delay(20);
 
-    // 4 MHz first, then the safe fallback. Higher rates mount but the
-    // card drops off the bus after ~30 s of sustained reads on this wiring.
-    const uint32_t rates[] = { SD_SPI_HZ, SD_SPI_HZ_MIN };
-    for (int i = 0; i < 2; i++) {
+    // 4 MHz first, then lower rungs. Higher rates mount but the card drops
+    // off the bus after ~30 s of sustained reads on this wiring.
+    uint32_t rates[4];
+    int n = sdRates(rates);
+    if (quiet) n = 1;
+    for (int i = 0; i < n; i++) {
         if (SD.begin(PIN_SD_CS, touchSPI, rates[i])) {
             sdMountedHz = rates[i];
+            sdReady = true;
             Serial.printf("SD ok at %u kHz: %llu MB\n", (unsigned)(rates[i] / 1000),
                           SD.cardSize() / (1024ULL * 1024ULL));
+            refreshSdSpace();
             return true;
         }
-        Serial.printf("SD %u kHz failed\n", (unsigned)(rates[i] / 1000));
+        if (!quiet) Serial.printf("SD %u kHz failed\n", (unsigned)(rates[i] / 1000));
         SD.end();
-        delay(40);
+        if (!quiet) delay(40);
     }
+    sdMountedHz = 0;
+    sdReady = false;
+    sdTotalB = sdFreeB = 0;
     return false;
 }
 
@@ -1917,10 +2021,13 @@ static bool recoverCard() {
         }
 
         SD.end();
+        sdReady = false;
         delay(120);
 
         if (!mountSD()) {
             Serial.println("sd: remount failed");
+            fileCount = 0;
+            refreshLibrary();
             break;
         }
 
@@ -2227,7 +2334,7 @@ static void jumpFile(int dir) {
     int n = stepIndex(dir, true);
     if (n < 0) return;
     savePosition();
-    audio.end();
+    audio.flush();          // same format -> begin() keeps the driver
     startVideo(n);
 }
 
@@ -2497,6 +2604,41 @@ static void marqueeTick() {
     drawTitle();
 }
 
+static void onCardLost();
+
+// A read error mid-clip is usually the bus, not the card: step the SD clock
+// down, remount, and carry on from where it stopped. Bounded to 3 tries in
+// 30 s so a really dead card still ends up on the error / no-card screen.
+static uint32_t ioWin = 0;
+static uint8_t  ioTries = 0;
+
+static bool recoverPlayback() {
+    if (currentIndex < 0 || currentIndex >= fileCount) return false;
+    uint32_t now = millis();
+    if (now - ioWin > 30000) { ioWin = now; ioTries = 0; }
+    if (++ioTries > 3) return false;
+
+    int idx = currentIndex;
+    String name = files[idx].name;
+    float at = player.position() - 1.0f;
+    if (at < 0) at = 0;
+    Serial.printf("playback: card error at %.1f s (%u kHz) - recovering\n",
+                  at, (unsigned)(sdMountedHz / 1000));
+
+    gWatchdogArmed = false;
+    player.close();
+    audio.flush();
+    sdStepDown(sdMountedHz);
+    SD.end();
+    sdReady = false;
+    delay(150);
+    bool ok = mountSD();
+    gWatchdogArmed = true;
+    if (!ok || !SD.exists(("/" + name).c_str())) return false;
+    startVideo(idx, at);
+    return inPlayer;
+}
+
 static void playerLoop() {
     if (!inPlayer) return;
 
@@ -2511,15 +2653,19 @@ static void playerLoop() {
             // through every file in a burst, and before the read bounds
             // were added it could freeze the whole UI.
             if (player.ioError()) {
-                Serial.println("playback: card read error");
-                exitPlayer();
-                pendingCardRecover = true;
-                showMessage("Card read error", "Reseat the card, then tap to retry");
+                savePosition();                 // resume point survives whatever follows
+                if (recoverPlayback()) return;
+                if (inPlayer) exitPlayer();
+                if (!sdReady) onCardLost();     // card is gone: hot-plug screen
+                else {
+                    pendingCardRecover = true;
+                    showMessage("Card read error", "Reseat the card, then tap to retry");
+                }
                 return;
             }
             savePosition();
             int n = loopMode ? stepIndex(+1, true) : stepIndex(+1, false);
-            if (n >= 0) { audio.end(); startVideo(n); }
+            if (n >= 0) { audio.flush(); startVideo(n); }
             else exitPlayer();
             return;
         }
@@ -2622,7 +2768,7 @@ static void initLvgl() {
 }
 
 void setup() {
-    Serial.setRxBufferSize(16384);  // upload bursts arrive faster than LVGL frames
+    Serial.setRxBufferSize(32768);  // upload bursts arrive faster than LVGL frames
     Serial.begin(921600);           // file upload over USB: 115200 was far too slow
     delay(300);
     Serial.printf("\n=== %s %s ===\n", APP_NAME, APP_VERSION);
@@ -2634,6 +2780,8 @@ void setup() {
     pinMode(PIN_BTN_BOOT, INPUT_PULLUP);
 
     player.attachAudio(&audio);   // without this the player drops every audio chunk
+    // 8 KB card blocks; 24 KB window stays under the 32 KB RX buffer.
+    uplink.configure(8192, 24 * 1024, uploadUiOpen, uploadUiUpdate, uploadUiDone);
 
     loadSettings();
     audio.setBoost(boostOn);
@@ -2655,7 +2803,9 @@ void setup() {
     if (!mountSD()) {
         Serial.println("SD mount failed - check CS 9 / MISO 16 / card format");
         buildSettings();
-        showMessage("No SD card", "Insert a FAT32 card with .avi files");
+        refreshLibrary();
+        showNoCard();               // loop() mounts it the moment one is inserted
+        sdNextPoll = millis() + 1200;
         gWatchdogArmed = true;
         return;
     }
@@ -2702,20 +2852,7 @@ static void dumpObj(lv_obj_t *o, int depth) {
 // ---------------------------------------------------------------------
 //  serial upload: "put <size> <name>" then exactly <size> raw bytes
 // ---------------------------------------------------------------------
-static File     upFile;
-static uint32_t upLeft = 0, upTotal = 0, upLastPrint = 0;
-static uint32_t upCrc = 0, upWantCrc = 0;
-static String   upName;
-
-static uint32_t crc32Update(uint32_t crc, const uint8_t *p, size_t n) {
-    crc = ~crc;
-    while (n--) {
-        crc ^= *p++;
-        for (int k = 0; k < 8; k++)
-            crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(crc & 1)));
-    }
-    return ~crc;
-}
+static bool upLibDirty = false;     // a finished upload added a clip
 
 // ---------------------------------------------------------------------
 //  upload overlay: animated receiving card on the panel
@@ -2724,7 +2861,6 @@ static lv_obj_t *upLayer = nullptr, *upCard = nullptr, *upBar = nullptr;
 static lv_obj_t *upPct = nullptr, *upBytes = nullptr, *upTitle = nullptr;
 static lv_obj_t *upCheck = nullptr, *upFileLbl = nullptr, *upSpinner = nullptr;
 static uint32_t upHideAt = 0;
-static uint32_t upLastRx = 0;
 static int      upLastPct = -1;
 
 static void upOpaExec(void *obj, int32_t v) {
@@ -2751,6 +2887,7 @@ static void uploadUiFade(bool in) {
 }
 
 static void uploadUiOpen(const String &name, uint32_t total) {
+    gWatchdogArmed = false;      // card writes can outlast a loop pass
     if (upLayer) {
         lv_anim_del(upLayer, upOpaExec);
         lv_obj_del(upLayer);
@@ -2826,19 +2963,58 @@ static void uploadUiOpen(const String &name, uint32_t total) {
     uploadUiFade(true);
 }
 
-static void uploadUiUpdate() {
-    if (!upLayer || !upBar || !upTotal) return;
-    uint32_t got = upTotal - upLeft;
-    int pct = (int)((uint64_t)got * 100 / upTotal);
-    if (pct == upLastPct) return;
+static void uploadUiUpdate(uint32_t got, uint32_t total, uint32_t bps) {
+    if (!upLayer || !upBar || !total) return;
+    int pct = (int)((uint64_t)got * 100 / total);
     upLastPct = pct;
+    noteActivity();
     lv_bar_set_value(upBar, pct, LV_ANIM_ON);
-    lv_label_set_text_fmt(upPct, "%d%%", pct);
-    lv_label_set_text_fmt(upBytes, "%u KB / %u KB",
-                          (unsigned)(got / 1024), (unsigned)(upTotal / 1024));
+    if (bps > 0 && got < total) {
+        uint32_t eta = (total - got) / bps;
+        lv_label_set_text_fmt(upPct, "%d%%  -  %u:%02u left", pct, (unsigned)(eta / 60), (unsigned)(eta % 60));
+    } else {
+        lv_label_set_text_fmt(upPct, "%d%%", pct);
+    }
+    char tb[48];    // libc snprintf: LVGL's formatter has no %f
+    snprintf(tb, sizeof(tb), "%.1f / %.1f MB   %u KB/s",
+             got / 1048576.0f, total / 1048576.0f, (unsigned)(bps / 1024));
+    lv_label_set_text(upBytes, tb);
+    lv_obj_align(upBytes, LV_ALIGN_TOP_MID, 0, 158);
+    lv_obj_align(upPct, LV_ALIGN_TOP_MID, 0, 132);
 }
 
-static void uploadUiDone(bool ok, const char *msg) {
+// One new clip: probe + thumbnail it instead of rescanning the card. A
+// full rescan stalled the next "put" of a batch past the browser timeout.
+static void libraryAddFile(const String &name, uint32_t size) {
+    int slot = -1;
+    for (int i = 0; i < fileCount; i++) if (files[i].name == name) { slot = i; break; }
+    if (slot < 0) {
+        if (fileCount >= MAX_FILES) return;
+        slot = fileCount++;
+    }
+    Entry &e = files[slot];
+    if (e.thumb) { free(e.thumb); e.thumb = nullptr; }
+    memset(&e.dsc, 0, sizeof(lv_img_dsc_t));
+    e.name = name;
+    e.size = size;
+    e.meta = AviMeta();
+    File f = SD.open(("/" + name).c_str(), FILE_READ);
+    if (f) {
+        e.mtime = (uint32_t)f.getLastWrite();
+        AviThumb::probe(f, e.meta);
+        f.close();
+    }
+    AviThumb::removeCache(name.c_str());
+    sortEntries();
+}
+
+static void uploadUiDone(bool ok, const char *msg, const String &name, uint32_t size) {
+    gWatchdogArmed = true;
+    if (ok) {
+        libraryAddFile(name, size);
+        sdFreeB = sdFreeB > size ? sdFreeB - size : 0;
+        upLibDirty = true;
+    }
     if (!upLayer) return;
     if (upSpinner) lv_obj_add_flag(upSpinner, LV_OBJ_FLAG_HIDDEN);
     if (ok) {
@@ -2865,103 +3041,13 @@ static void uploadUiDone(bool ok, const char *msg) {
 }
 
 static void beginUpload(uint32_t size, uint32_t crc, String name) {
-    if (inPlayer) { Serial.println("ERR busy"); return; }
-    if (!size) { Serial.println("ERR size"); return; }
-
-    name.replace("/", "_");
-    name.replace("\\", "_");
-    name.replace("\t", " ");
-    if (!name.endsWith(".avi") && !name.endsWith(".AVI")) name += ".avi";
-
-    uint64_t total = SD.totalBytes();
-    uint64_t used = SD.usedBytes();
-    uint64_t freeB = total > used ? total - used : 0;
-    if (size + 65536ULL > freeB) { Serial.println("ERR space"); return; }
-
-    String path = "/" + name;
-    if (SD.exists(path.c_str())) SD.remove(path.c_str());
-
-    upFile = SD.open(path.c_str(), FILE_WRITE);
-    if (!upFile) { Serial.println("ERR open"); return; }
-
-    upName = name;
-    upTotal = size;
-    upLeft = size;
-    upLastPrint = 0;
-    upLastRx = millis();
-    upCrc = 0;
-    upWantCrc = crc;
-    uploadUiOpen(name, size);
-    Serial.printf("READY %u\n", (unsigned)size);
-}
-
-static void serviceUpload() {
-    uint8_t buf[512];
-
-    // If the link stalls mid-transfer, do not leave the panel frozen at 95%.
-    if (upLeft && millis() - upLastRx > 8000) {
-        upFile.close();
-        SD.remove(("/" + upName).c_str());
-        upLeft = 0;
-        upName = "";
-        Serial.println("ERR timeout");
-        uploadUiDone(false, "Transfer timed out");
-        return;
-    }
-
-    // Drain a healthy slice of the RX buffer each pass: at 921600 the
-    // UART fills fast and a single 256-byte read per LVGL frame overflows it.
-    for (int pass = 0; pass < 32 && upLeft; pass++) {
-        size_t avail = Serial.available();
-        if (!avail) return;
-
-        size_t want = avail < upLeft ? avail : upLeft;
-        if (want > sizeof(buf)) want = sizeof(buf);
-        size_t n = Serial.read(buf, want);
-        if (!n) return;
-
-        size_t wrote = upFile.write(buf, n);
-        if (wrote != n) {
-            upFile.close();
-            SD.remove(("/" + upName).c_str());
-            upLeft = 0;
-            Serial.println("ERR write");
-            uploadUiDone(false, "Write failed");
-            return;
-        }
-
-        upLeft -= n;
-        upLastRx = millis();
-        upCrc = crc32Update(upCrc, buf, n);
-        uploadUiUpdate();
-        uint32_t got = upTotal - upLeft;
-        // 8 KB acknowledgements let the browser keep only a small window in
-        // flight instead of filling the UART faster than the card can write.
-        if (got - upLastPrint >= 8192 || upLeft == 0) {
-            upLastPrint = got;
-            Serial.printf("P %u\n", (unsigned)got);
-        }
-    }
-
-    if (upLeft == 0) {
-        upFile.close();
-        if (upCrc != upWantCrc) {
-            SD.remove(("/" + upName).c_str());
-            upName = "";
-            Serial.println("ERR crc");
-            uploadUiDone(false, "Checksum mismatch");
-            return;
-        }
-        uploadUiDone(true, nullptr);
-        Serial.printf("OK put %u %s\n", (unsigned)upTotal, upName.c_str());
-        upName = "";
-        scanLibrary();
-        buildThumbs();
-        refreshLibrary();
-    }
+    if (!sdReady) { Serial.println("ERR nocard"); return; }
+    if (inPlayer) exitPlayer();             // the browser asked: stop and receive
+    uplink.start(size, crc, name, sdFreeB);
 }
 
 static void handleCommand(const String &cmd) {
+    if (uplink.handleCommand(cmd)) return;   // baud / ping
     if (cmd == "ui") {
         for (int i = 0; i < 4; i++) {
             switchTab(i);
@@ -3012,18 +3098,17 @@ static void handleCommand(const String &cmd) {
                       ESP.getChipModel(),
                       (unsigned)(ESP.getFlashChipSize() / (1024 * 1024)),
                       APP_VERSION,
-                      (unsigned)(SD.cardSize() / (1024ULL * 1024ULL)));
+                      (unsigned)(sdReady ? SD.cardSize() / (1024ULL * 1024ULL) : 0));
     } else if (cmd == "ls") {
-        uint32_t cardMB = (uint32_t)(SD.cardSize() / (1024ULL * 1024ULL));
-        uint64_t total = SD.totalBytes();
-        uint64_t used = SD.usedBytes();
-        uint32_t freeMB = (uint32_t)((total > used ? total - used : 0) / (1024ULL * 1024ULL));
+        uint32_t cardMB = sdReady ? (uint32_t)(SD.cardSize() / (1024ULL * 1024ULL)) : 0;
+        uint32_t freeMB = (uint32_t)(sdFreeB / (1024ULL * 1024ULL));
         Serial.printf("LS %d %u %u\n", fileCount, (unsigned)cardMB, (unsigned)freeMB);
         for (int i = 0; i < fileCount; i++)
             Serial.printf("F\t%d\t%u\t%s\n", i, (unsigned)files[i].size, files[i].name.c_str());
         Serial.println("END");
     } else if (cmd.startsWith("rm ")) {
         int i = cmd.substring(3).toInt();
+        if (inPlayer && i == currentIndex) exitPlayer();   // never delete an open file
         bool ok = deleteFileAt(i);
         refreshLibrary();
         Serial.printf("OK rm %d %d\n", i, ok ? 1 : 0);
@@ -3167,6 +3252,7 @@ static void handleCommand(const String &cmd) {
 
 static void pollSerial() {
     static String cmd;
+    if (Serial.available()) uplink.noteRx();
     while (Serial.available()) {
         char c = (char)Serial.read();
         if (c == '\n' || c == '\r') {
@@ -3179,18 +3265,87 @@ static void pollSerial() {
     }
 }
 
+// ---------------------------------------------------------------------
+//  SD hot-plug: the module has no card-detect pin, so the slot is probed.
+//  Mounted: one raw sector read every 1.5 s (two misses = removed).
+//  Empty:   a quiet single-rate mount attempt every 1.2 s.
+//  Skipped while playing or uploading; those paths report I/O errors.
+// ---------------------------------------------------------------------
+static uint8_t  sdMiss = 0;
+
+static void onCardMounted() {
+    gWatchdogArmed = false;
+    screenWake();
+    noteActivity();
+    if (!SD.exists("/mxplayer")) SD.mkdir("/mxplayer");
+    if (!SD.exists("/mxplayer/thumbs")) SD.mkdir("/mxplayer/thumbs");
+    scanLibrary();
+    buildThumbs();
+    refreshLibrary();
+    lv_scr_load(scrLibrary);
+    Serial.printf("sd: card ready, %d video(s)\n", fileCount);
+    Serial.printf("CARD 1 %d\n", fileCount);   // unsolicited: the browser refreshes its list
+    gWatchdogArmed = true;
+}
+
+static void onCardLost() {
+    Serial.println("sd: card removed");
+    closeDlg();
+    closeResumeDlg();
+    SD.end();
+    sdReady = false;
+    sdMountedHz = 0;
+    sdTotalB = sdFreeB = 0;
+    for (int i = 0; i < fileCount; i++) {
+        if (files[i].thumb) { free(files[i].thumb); files[i].thumb = nullptr; }
+    }
+    fileCount = 0;
+    currentIndex = -1;
+    refreshLibrary();
+    Serial.println("CARD 0");                   // unsolicited: the browser greys its list
+    showNoCard();
+}
+
+static void cardWatch() {
+    if (inPlayer || uplink.active() || upLayer) return;
+    uint32_t now = millis();
+    if ((int32_t)(now - sdNextPoll) < 0) return;
+
+    if (sdReady) {
+        sdNextPoll = now + 1500;
+        if (sdCardResponds()) { sdMiss = 0; return; }
+        if (++sdMiss < 2) { sdNextPoll = now + 200; return; }
+        sdMiss = 0;
+        onCardLost();
+    } else {
+        sdNextPoll = now + 1200;
+        if (mountSD(true)) {
+            sdMiss = 0;
+            Serial.println("sd: card inserted");
+            onCardMounted();
+        }
+    }
+}
+
 void loop() {
     gLoopBeat++;
     gLoopPhase = 7;
-    if (upLeft) serviceUpload();
+    if (uplink.active()) uplink.service();
     else pollSerial();
+    uplink.tick();
 
-    if (upHideAt && (int32_t)(millis() - upHideAt) >= 0) {
+    if (upHideAt && (int32_t)(millis() - upHideAt) >= 0 && !uplink.active()) {
         upHideAt = 0;
+        if (upLibDirty && !inPlayer) {
+            upLibDirty = false;
+            buildThumbs();          // only the new clip has no thumbnail yet
+            refreshLibrary();
+        }
         uploadUiFade(false);
     }
 
     idleCheck();
+    cardWatch();
 
     if (inPlayer) {
         playerLoop();
@@ -3204,6 +3359,7 @@ void loop() {
         bool back = recoverCard();
         gLoopPhase = 6;
         if (back) lv_scr_load(scrLibrary);
+        else showNoCard();          // hot-plug takes it from here
     }
     lv_timer_handler();
     gLoopPhase = 1;

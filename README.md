@@ -72,6 +72,7 @@ The converter runs entirely in the browser with ffmpeg.wasm. Nothing is uploaded
 - **Settings pages** - Picture, Sound, Playback and System.
 - **Audio boost** up to +4 dB for quiet clips.
 - **Scrolling titles** for long filenames.
+- **SD hot-plug** - remove or insert the card at any time; the library reloads on its own, no restart.
 
 ### Web converter
 
@@ -81,6 +82,7 @@ The converter runs entirely in the browser with ffmpeg.wasm. Nothing is uploaded
 - **Output check** - frames are read back from the finished AVI; a blank capture is rejected.
 - **Export** - Save AVI for one clip, ZIP for several. Export names are editable.
 - **Device link** - one persistent USB connection at 921600 baud: list, play and delete card videos; upload finished AVIs with CRC32 verification.
+- **Fast uploads** - with firmware 1.3.0+ the link switches to 2 Mbaud for the transfer when the USB bridge supports it, and falls back to 921600 automatically. The board writes 4-8 KB sector-aligned blocks and shows progress, speed and time left.
 - **Browser flashing** - esptool-js writes the bundled firmware images; MD5 verification is always enabled.
 - **Stop rendering** - cancels a capture or reloads the ffmpeg worker.
 
@@ -122,6 +124,8 @@ The display, touch controller and microSD share one SPI bus with separate chip s
 
 **microSD:** the firmware mounts the card at **4 MHz**. Higher rates mounted but failed after roughly 30 seconds of playback on the tested wiring. A faster card will not fix a marginal bus.
 
+**Self-tuning card speed (1.3.0+):** if a read fails during playback, the firmware drops the SPI clock one step, remounts and continues the clip from the same position. A step-down that was needed is stored in NVS, so it happens at most once per step. Settings -> Restore defaults clears it. This also makes it safe to try a higher `SD_SPI_HZ` in `app_config.h`: if the bus cannot hold it, the board backs off by itself.
+
 ---
 
 ## Firmware build
@@ -141,24 +145,25 @@ The serial monitor runs at 921600 baud.
 
 ### Mini build: 1.8" ST7735 (ESP32-WROOM-32)
 
-A second platform target drives the 1.8" ST7735 128x160 module (with its onboard microSD slot) from a classic ESP32, no PSRAM and no touch:
+A second platform target drives the 1.8" ST7735 128x160 module and a separate microSD module from a classic ESP32, no PSRAM and no touch. It comes in two builds, one per control style:
 
 ```bash
-pio run -e mini_st7735
-pio run -e mini_st7735 --target upload
+pio run -e mini_st7735 --target upload    # EC11 rotary encoder
+pio run -e mini_buttons --target upload   # 3 push buttons
 ```
 
 | Function | GPIO |
 |---|---|
 | TFT SCK / SDA / CS / A0 / RESET / LED | 18 / 23 / 22 / 2 / 4 / 32 |
-| SD SCK / MOSI / MISO / CS | 18 / 23 / 19 / 5 |
+| microSD module SCK / MOSI / MISO / CS | 18 / 23 / 19 / 5 |
 | MAX98357A BCLK / LRC / DIN | 14 / 21 / 33 |
-| EC11 encoder module CLK / DT / SW | 25 / 26 / 27 |
-| EC11 encoder module + / GND | 3V3 / GND |
-| Optional Back / Play buttons | 13 / 16 |
+| Encoder build: EC11 CLK / DT / SW | 25 / 26 / 27 |
+| Buttons build: Up / Down / OK (each to GND) | 25 / 26 / 27 |
 
 - Output profile: **160x128**, 15 fps, Balanced. Pick **1.8" 160×128** in the web converter's Screen setting.
-- Controls: `MINI_INPUT_ENCODER=1` + `MINI_ENCODER_ONLY=1` (default) uses the EC11 encoder alone — turn to move, press to select/play, hold 600 ms for Back/Menu. Drop `MINI_ENCODER_ONLY` to add Back/Play buttons; drop `MINI_INPUT_ENCODER` for three buttons (Up/Down/Select).
+- Encoder: turn to move or change volume, press to select or play, hold for Back/Menu.
+- Buttons: Up/Down to move or change volume (hold to repeat), tap OK to select or play, hold OK for Back/Menu.
+- The web flasher has both builds; the Encoder / Buttons switch under Wiring picks the diagram and the firmware.
 - The 2.8" build is unchanged; `pio run` still targets it.
 
 | Setting | Value |
@@ -324,6 +329,7 @@ mx-player-on-esp32/
       AviPlayer/          AVI demuxer, MJPEG decode, frame pacing, zoom
       AviThumb/           header probe, thumbnail cache
       AudioOut/           I2S PCM output and ring buffer
+      Uplink/             USB upload receiver, link speed, SD presence probe
     src/
       main.cpp            library, settings and player UI
     platformio.ini

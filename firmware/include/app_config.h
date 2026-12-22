@@ -11,7 +11,7 @@
 
 #define APP_NAME    "MX Player"
 #define APP_TAGLINE "Pocket movie player"
-#define APP_VERSION "1.2.1"
+#define APP_VERSION "1.3.0"
 
 #if defined(BOARD_MINI_ST7735)
 
@@ -45,7 +45,8 @@
 //   + -> 3V3, GND -> GND, CLK -> PIN_ENC_A, DT -> PIN_ENC_B, SW -> PIN_ENC_SW
 // Encoder only: short press = Select, hold >= 600 ms = Back/Menu.
 // Optional extra buttons: Back = 13, Play = 16 (omit MINI_ENCODER_ONLY).
-// 3-button build: Up/Down/Select = 25/26/27, Back = 13.
+// 3-button build (env mini_buttons): Up = 25, Down = 26, OK = 27,
+// each button to GND. Tap OK = Select, hold OK = Back/Menu.
 #define PIN_ENC_A     25
 #define PIN_ENC_B     26
 #define PIN_ENC_SW    27

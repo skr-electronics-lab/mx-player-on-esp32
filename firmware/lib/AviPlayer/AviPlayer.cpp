@@ -101,6 +101,9 @@ bool AviPlayer::open(const char *path) {
 
     _curFrame = 0;
     _stagedLen = 0;
+    _audioRem = 0;
+    _audioPad = false;
+    _audioWait = false;
     _eof = false;
     _playing = true;
     _open = true;
@@ -119,19 +122,17 @@ void AviPlayer::close() {
     _pushing = false;
     if (_file) _file.close();
     if (_frameOffsets) { free(_frameOffsets); _frameOffsets = nullptr; }
-#if defined(BOARD_MINI_ST7735)
-    // Release frame/JPEG buffers on PSRAM-less ESP32 so library, uploads,
-    // and audio self-test have maximum contiguous heap.
-    if (_fb) { free(_fb); _fb = nullptr; }
-    if (_fb2) { free(_fb2); _fb2 = nullptr; }
-    if (_jpegBuf) { free(_jpegBuf); _jpegBuf = nullptr; }
-#endif
+    // Keep _fb and _jpegBuf allocated across clips on all targets to prevent
+    // repeated 40 KB / 28 KB heap fragmentation after playing several videos.
     _frameCount = 0;
     _open = false;
     _playing = false;
     _eof = false;
     _ioError = false;
     _stagedLen = 0;
+    _audioRem = 0;
+    _audioPad = false;
+    _audioWait = false;
     _curFrame = 0;
     memset(&_info, 0, sizeof(_info));
 }
@@ -296,72 +297,89 @@ bool AviPlayer::buildIndex(uint32_t idx1Offset, uint32_t idx1Size) {
     } else {
         idx1Size = 0;
     }
+    if (!idx1Offset || idx1Size < 16) return scanIndex();
 
-    if (idx1Offset && idx1Size >= 16) {
-        uint32_t entries = idx1Size / 16;
-        // dwChunkOffset is relative to the 'movi' FOURCC in most files
-        // (ffmpeg), but a few muxers use the data start instead. Probe
-        // each candidate and keep the one that lands on a video chunk.
-        const int32_t bases[3] = { -4, 0, 8 };
-        for (int attempt = 0; attempt < 3; attempt++) {
-            uint32_t base = (uint32_t)((int32_t)_moviStart + bases[attempt]);
+    // idx1 is read in 512-byte blocks (32 entries) rather than four 4-byte
+    // reads per entry, and only once: the old code walked the whole index up
+    // to three times, which made opening a long clip take seconds on a slow
+    // SPI card.
+    const uint32_t entries = idx1Size / 16;
+    const uint32_t PER_BLK = 32;
+    uint8_t blk[PER_BLK * 16];
 
-            _file.seek(idx1Offset);
-            uint32_t firstOff = 0;
-            bool got = false;
-
-            for (uint32_t i = 0; i < entries; i++) {
-                uint32_t ckid = rd32(_file);
-                rd32(_file);                 // flags
-                uint32_t off = rd32(_file);
-                rd32(_file);                 // size
-                if (!got && (ckid == fourcc("00dc") || ckid == fourcc("00db"))) {
-                    firstOff = off;
-                    got = true;
-                }
-            }
-            if (!got) break;
-            if (firstOff >= fsize) continue;
-
-            _file.seek(base + firstOff);
-            uint32_t probe = rd32(_file);
-            if (probe == fourcc("00dc") || probe == fourcc("00db")) {
-                uint32_t allocCount = entries;
-#if defined(BOARD_MINI_ST7735)
-                // Count video chunks only so classic ESP32 (no PSRAM) doesn't
-                // waste half the index buffer on audio entries.
-                uint32_t vcount = 0;
-                _file.seek(idx1Offset);
-                for (uint32_t i = 0; i < entries; i++) {
-                    uint32_t ckid = rd32(_file);
-                    rd32(_file); rd32(_file); rd32(_file);
-                    if (ckid == fourcc("00dc") || ckid == fourcc("00db")) vcount++;
-                }
-                if (vcount == 0) return scanIndex();
-                allocCount = vcount;
-#endif
-                if (!_frameOffsets) {
-                    _frameOffsets = (uint32_t *)heap_caps_malloc(sizeof(uint32_t) * (allocCount + 1),
-                                                                 MALLOC_CAP_SPIRAM);
-                    if (!_frameOffsets) _frameOffsets = (uint32_t *)malloc(sizeof(uint32_t) * (allocCount + 1));
-                }
-                if (!_frameOffsets) { _error = "index alloc"; return false; }
-
-                _frameCount = 0;
-                _file.seek(idx1Offset);
-                for (uint32_t i = 0; i < entries && _frameCount < allocCount; i++) {
-                    uint32_t ckid = rd32(_file);
-                    rd32(_file);
-                    uint32_t off = rd32(_file);
-                    rd32(_file);
-                    if ((ckid == fourcc("00dc") || ckid == fourcc("00db")) &&
-                        base + off + 8 < fsize)
-                        _frameOffsets[_frameCount++] = base + off;
-                }
-                if (_frameCount) return true;
+    // 1) first video entry -> which base its offsets are relative to
+    uint32_t firstOff = 0;
+    bool got = false;
+    _file.seek(idx1Offset);
+    for (uint32_t i = 0; i < entries && !got;) {
+        uint32_t n = entries - i < PER_BLK ? entries - i : PER_BLK;
+        if (_file.read(blk, n * 16) != (int)(n * 16)) break;
+        for (uint32_t k = 0; k < n; k++) {
+            uint32_t ckid = le32(blk + k * 16);
+            if (ckid == fourcc("00dc") || ckid == fourcc("00db")) {
+                firstOff = le32(blk + k * 16 + 8);
+                got = true;
+                break;
             }
         }
+        i += n;
     }
+    if (!got || firstOff >= fsize) return scanIndex();
+
+    // dwChunkOffset is relative to the 'movi' FOURCC in most files (ffmpeg),
+    // but a few muxers use the data start instead. Probe each candidate and
+    // keep the one that lands on a video chunk.
+    const int32_t bases[3] = { -4, 0, 8 };
+    bool haveBase = false;
+    uint32_t base = 0;
+    for (int attempt = 0; attempt < 3 && !haveBase; attempt++) {
+        base = (uint32_t)((int32_t)_moviStart + bases[attempt]);
+        _file.seek(base + firstOff);
+        uint32_t probe = rd32(_file);
+        haveBase = (probe == fourcc("00dc") || probe == fourcc("00db"));
+    }
+    if (!haveBase) return scanIndex();
+
+    // 2) one pass to fill the table. Size it from the header's frame count
+    //    (video entries only, which matters on PSRAM-less boards) and grow if
+    //    the header under-reported.
+    uint32_t cap = _info.frames ? _info.frames + 8 : 512;
+    if (cap > entries) cap = entries;
+    _frameOffsets = (uint32_t *)heap_caps_malloc(sizeof(uint32_t) * (cap + 1), MALLOC_CAP_SPIRAM);
+    if (!_frameOffsets) _frameOffsets = (uint32_t *)malloc(sizeof(uint32_t) * (cap + 1));
+    if (!_frameOffsets) { _error = "index alloc"; return false; }
+
+    _frameCount = 0;
+    _file.seek(idx1Offset);
+    for (uint32_t i = 0; i < entries;) {
+        uint32_t n = entries - i < PER_BLK ? entries - i : PER_BLK;
+        if (_file.read(blk, n * 16) != (int)(n * 16)) {
+            if (_frameCount == 0) { _ioError = true; _error = "card read error"; return false; }
+            break;                                   // keep what we have
+        }
+        for (uint32_t k = 0; k < n; k++) {
+            const uint8_t *e = blk + k * 16;
+            uint32_t ckid = le32(e);
+            if (ckid != fourcc("00dc") && ckid != fourcc("00db")) continue;
+            uint32_t off = le32(e + 8);
+            if (base + off + 8 >= fsize) continue;
+            if (_frameCount >= cap) {
+                uint32_t ncap = cap + cap / 2 + 64;
+                if (ncap > entries) ncap = entries;
+                if (ncap <= cap) break;
+                uint32_t *grown = (uint32_t *)realloc(_frameOffsets, sizeof(uint32_t) * (ncap + 1));
+                if (!grown) break;
+                _frameOffsets = grown;
+                cap = ncap;
+            }
+            _frameOffsets[_frameCount++] = base + off;
+        }
+        i += n;
+    }
+    if (_frameCount) return true;
+
+    free(_frameOffsets);
+    _frameOffsets = nullptr;
     return scanIndex();
 }
 
@@ -408,7 +426,63 @@ void AviPlayer::rebaseClock() {
 }
 
 bool AviPlayer::readChunk(bool withAudio) {
+    _audioWait = false;
     if (_stagedLen) return true;                 // already holding a frame
+
+    // Resume a partially streamed audio chunk without seeking or re-reading
+    // its header. Handles chunks larger than the ring buffer and avoids
+    // dropping mono->stereo widened samples when the ring is nearly full.
+    if (_audioRem > 0) {
+        if (!withAudio || !_audio || !_audio->running() || !_info.audioRate) {
+            _file.seek(_file.position() + _audioRem + (_audioPad ? 1 : 0));
+            _audioRem = 0;
+            _audioPad = false;
+        } else {
+            const size_t mult = (_info.audioChannels < 2) ? 2 : 1;
+            const size_t align = (_info.audioChannels < 2) ? 2 : 4;
+            while (_audioRem > 0) {
+                size_t room = _audio->freeBytes();
+                size_t chunk = _audioRem > 1024 ? 1024 : _audioRem;
+                if (chunk > align) chunk -= (chunk % align);
+                // FreeRTOS bytebuf reserves ~8 B per item; keep 16 B margin.
+                size_t need = chunk * mult + 16;
+                if (room < need) {
+                    // Try a smaller aligned slice before yielding to the main loop.
+                    if (room <= 16 + align * mult) {
+                        _audioWait = true;
+                        return true;
+                    }
+                    size_t fit = (room - 16) / mult;
+                    fit -= (fit % align);
+                    if (fit == 0) {
+                        _audioWait = true;
+                        return true;
+                    }
+                    if (fit < chunk) chunk = fit;
+                    if (chunk > _audioRem) chunk = _audioRem;
+                }
+                int16_t tmp[512];
+                uint32_t curPos = _file.position();
+                size_t n = _file.read((uint8_t *)tmp, chunk);
+                if (n != chunk) {
+                    delay(2);
+                    _file.seek(curPos);
+                    n = _file.read((uint8_t *)tmp, chunk);
+                }
+                if (n != chunk) {
+                    _ioError = true;
+                    _audioRem = 0;
+                    _audioPad = false;
+                    return false;
+                }
+                _audio->write(tmp, n / 2);
+                _audioRem -= n;
+            }
+            if (_audioPad) _file.seek(_file.position() + 1);
+            _audioPad = false;
+            return true;
+        }
+    }
 
     // Every pass must advance by at least one chunk header, and the whole
     // call is bounded by a hop count and a time box. A card that starts
@@ -422,7 +496,14 @@ bool AviPlayer::readChunk(bool withAudio) {
         if ((millis() - t0) > 60) return true;   // no frame yet, retry next tick
 
         uint8_t hdr[8];
-        if (_file.read(hdr, 8) != (int)sizeof(hdr)) { _ioError = true; return false; }
+        int hgot = _file.read(hdr, 8);
+        if (hgot != (int)sizeof(hdr)) {
+            // One clean retry handles transient SPI glitches on jumper wiring.
+            delay(2);
+            _file.seek(pos);
+            hgot = _file.read(hdr, 8);
+            if (hgot != (int)sizeof(hdr)) { _ioError = true; return false; }
+        }
 
         uint32_t cid = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8) |
                        ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
@@ -450,36 +531,25 @@ bool AviPlayer::readChunk(bool withAudio) {
                 continue;
             }
             size_t got = _file.read(_jpegBuf, csz);
-            if (got != csz) {                    // short read = card trouble
+            if (got != csz) {                    // one retry for transient SPI drop
+                delay(2);
+                _file.seek(body);
+                got = _file.read(_jpegBuf, csz);
+            }
+            if (got != csz) {                    // real card trouble
                 _stagedLen = 0;
                 _ioError = true;
                 return false;
             }
             _stagedLen = got;
-            _file.seek(next);
+            if (csz & 1) _file.seek(next);       // avoid redundant seek on aligned chunks
             return true;
         }
 
         if (cid == fourcc("01wb") && withAudio && _audio && _audio->running() && _info.audioRate) {
-            size_t room = _audio->freeBytes();
-            if (csz > room) {
-                // not enough space: rewind and let the caller try again
-                _file.seek(pos);
-                return true;
-            }
-            size_t want = csz;
-            size_t done = 0;
-            while (done < want) {
-                size_t chunk = want - done;
-                if (chunk > 1024) chunk = 1024;
-                int16_t tmp[512];
-                size_t n = _file.read((uint8_t *)tmp, chunk);
-                if (n != chunk) { _ioError = true; _file.seek(next); return false; }
-                _audio->write(tmp, n / 2);
-                done += n;
-            }
-            _file.seek(next);
-            return true;
+            _audioRem = csz;
+            _audioPad = (csz & 1) != 0;
+            return readChunk(true);
         }
 
         _file.seek(next);                        // unknown / other stream
@@ -507,6 +577,49 @@ bool AviPlayer::decodeStaged() {
     return ok;
 }
 
+// ---------------------------------------------------------------------
+//  OSD hole: full-width rows are pushed around a protected rectangle
+// ---------------------------------------------------------------------
+void AviPlayer::setOsdHole(int x, int y, int w, int h) {
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > SCR_W) w = SCR_W - x;
+    if (y + h > SCR_H) h = SCR_H - y;
+    if (w <= 0 || h <= 0) { clearOsdHole(); return; }
+    _holeX = x; _holeY = y; _holeW = w; _holeH = h;
+}
+
+// Caller holds startWrite(). rows points at row y0 of a SCR_W-wide buffer.
+void AviPlayer::pushRows(const uint16_t *rows, int y0, int n) {
+    while (n > 0) {
+        const int hy0 = _holeY, hy1 = _holeY + _holeH;
+        if (_holeW <= 0 || _holeH <= 0 || y0 + n <= hy0 || y0 >= hy1) {
+            _tft->setAddrWindow(0, y0, SCR_W, n);
+            _tft->pushColors((uint16_t *)rows, (uint32_t)SCR_W * n, false);
+            return;
+        }
+        if (y0 < hy0) {                               // band above the hole
+            int a = hy0 - y0;
+            _tft->setAddrWindow(0, y0, SCR_W, a);
+            _tft->pushColors((uint16_t *)rows, (uint32_t)SCR_W * a, false);
+            rows += (size_t)a * SCR_W; y0 += a; n -= a;
+            continue;
+        }
+        int in = hy1 - y0;                            // rows beside the hole
+        if (in > n) in = n;
+        const int lx = _holeX, rx = _holeX + _holeW;
+        if (lx > 0) {
+            _tft->setAddrWindow(0, y0, lx, in);
+            for (int r = 0; r < in; r++) _tft->pushColors((uint16_t *)rows + (size_t)r * SCR_W, lx, false);
+        }
+        if (rx < SCR_W) {
+            _tft->setAddrWindow(rx, y0, SCR_W - rx, in);
+            for (int r = 0; r < in; r++) _tft->pushColors((uint16_t *)rows + (size_t)r * SCR_W + rx, SCR_W - rx, false);
+        }
+        rows += (size_t)in * SCR_W; y0 += in; n -= in;
+    }
+}
+
 // Push _fb to the panel: 1:1 when the frame is exactly the screen size,
 // otherwise nearest-neighbour into _fb2 with cropping (zoom) or centring.
 void AviPlayer::pushFrame() {
@@ -517,7 +630,7 @@ void AviPlayer::pushFrame() {
     if (_zoom <= 1.001f && w == SCR_W && h == SCR_H) {
         _pushing = true;
         _tft->startWrite();
-        _tft->pushImage(0, 0, w, h, _fb);
+        pushRows(_fb, 0, SCR_H);
         _tft->endWrite();
         _pushing = false;
         return;
@@ -534,30 +647,34 @@ void AviPlayer::pushFrame() {
     const uint32_t stepY = (uint32_t)(((uint64_t)h << 16) / (uint32_t)dh);
 
 #if defined(BOARD_MINI_ST7735)
-    // Stream scaled rows through a tiny stack buffer instead of allocating a
-    // second 40 KB framebuffer on PSRAM-less classic ESP32.
-    uint16_t line[SCR_W];
+    // Stream scaled 8-row strips (2.5 KB) instead of 128 tiny 1-row SPI writes
+    // — much smoother zoom playback without allocating a 40 KB _fb2 buffer.
+    static const int STRIP_H = 8;
+    uint16_t strip[SCR_W * STRIP_H];
     _pushing = true;
     _tft->startWrite();
-    _tft->setAddrWindow(0, 0, SCR_W, SCR_H);
-    for (int dy = 0; dy < SCR_H; dy++) {
-        int syi = dy - offY;
-        if (syi < 0 || syi >= dh) {
-            memset(line, 0, sizeof(line));
-            _tft->pushColors(line, SCR_W, false);
-            continue;
+    for (int dy0 = 0; dy0 < SCR_H; dy0 += STRIP_H) {
+        int rows = (dy0 + STRIP_H <= SCR_H) ? STRIP_H : (SCR_H - dy0);
+        for (int r = 0; r < rows; r++) {
+            int dy = dy0 + r;
+            uint16_t *line = strip + r * SCR_W;
+            int syi = dy - offY;
+            if (syi < 0 || syi >= dh) {
+                memset(line, 0, SCR_W * 2);
+                continue;
+            }
+            uint32_t sy = ((uint32_t)syi * stepY) >> 16;
+            if (sy >= (uint32_t)h) sy = h - 1;
+            const uint16_t *src = _fb + (size_t)sy * w;
+            int sxi = -offX;
+            for (int dx = 0; dx < SCR_W; dx++, sxi++) {
+                if (sxi < 0 || sxi >= dw) { line[dx] = 0; continue; }
+                uint32_t sx = ((uint32_t)sxi * stepX) >> 16;
+                if (sx >= (uint32_t)w) sx = w - 1;
+                line[dx] = src[sx];
+            }
         }
-        uint32_t sy = ((uint32_t)syi * stepY) >> 16;
-        if (sy >= (uint32_t)h) sy = h - 1;
-        const uint16_t *src = _fb + (size_t)sy * w;
-        int sxi = -offX;
-        for (int dx = 0; dx < SCR_W; dx++, sxi++) {
-            if (sxi < 0 || sxi >= dw) { line[dx] = 0; continue; }
-            uint32_t sx = ((uint32_t)sxi * stepX) >> 16;
-            if (sx >= (uint32_t)w) sx = w - 1;
-            line[dx] = src[sx];
-        }
-        _tft->pushColors(line, SCR_W, false);
+        pushRows(strip, dy0, rows);
     }
     _tft->endWrite();
     _pushing = false;
@@ -589,7 +706,7 @@ void AviPlayer::pushFrame() {
 
     _pushing = true;
     _tft->startWrite();
-    _tft->pushImage(0, 0, SCR_W, SCR_H, _fb2);
+    pushRows(_fb2, 0, SCR_H);
     _tft->endWrite();
     _pushing = false;
 #endif
@@ -631,8 +748,8 @@ bool AviPlayer::tick() {
     // -----------------------------------------------------------------
     if (_audio && _audio->running() && _info.audioRate) {
 #if defined(BOARD_MINI_ST7735)
-        const size_t RING_TARGET = (AUDIO_RING_SIZE * 5) / 8;   // ~10 KB of 16 KB
-        const size_t RING_LOW    = AUDIO_RING_SIZE / 4;         // ~4 KB
+        const size_t RING_TARGET = (AUDIO_RING_SIZE * 2) / 3;   // ~8 KB ring + 12 KB DMA (~230 ms)
+        const size_t RING_LOW    = AUDIO_RING_SIZE / 5;         // only drop below ~2.4 KB
 #else
         const size_t RING_TARGET = 18 * 1024;   // ~200 ms queued
         const size_t RING_LOW    = 8 * 1024;    // ~90 ms
@@ -677,6 +794,7 @@ bool AviPlayer::tick() {
                 _eof = true;
                 break;
             }
+            if (_audioWait) break;               // ring full: yield instead of spinning SD
         }
 
         if ((_eof || _ioError) && !_stagedLen) return false;
@@ -729,6 +847,9 @@ void AviPlayer::seekTo(float seconds) {
     _file.seek(_frameOffsets[frame]);
     _curFrame = frame;
     _stagedLen = 0;
+    _audioRem = 0;
+    _audioPad = false;
+    _audioWait = false;
     _eof = false;
     if (_audio) _audio->flush();
     rebaseClock();

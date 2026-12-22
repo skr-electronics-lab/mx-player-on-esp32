@@ -456,6 +456,7 @@ input[type="range"]::-moz-range-thumb { inline-size: var(--slider-thumb-size); b
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.65), 0 0 0 1px var(--line-2);
 }
 #previewCanvas:not([data-on]) { visibility: hidden; }
+#previewCanvas { touch-action: none; user-select: none; }
 
 .screen-empty {
   position: absolute; inset: 0; z-index: 2;
@@ -687,6 +688,8 @@ body:not(.has-sel) .clipbar { display: none; }
   transition: border-color 140ms var(--ease), background 140ms var(--ease);
 }
 .fw-row b { font: 500 11px/1 ui-monospace, Consolas, monospace; color: var(--subtle); }
+.fw-row[data-board^="mini"] { cursor: pointer; }
+.fw-row[data-board^="mini"]:not(.active):hover { border-color: var(--ring-hover); }
 .fw-row.active {
   border-color: var(--line-2);
   background: var(--surface);

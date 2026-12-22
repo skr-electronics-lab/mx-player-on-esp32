@@ -2,7 +2,7 @@
 //  MX Player on ESP32 - 1.8" ST7735 160x128 mini firmware
 //
 //  Classic ESP32 (no PSRAM, no touch) + ST7735 160x128 + MAX98357A
-//  + onboard microSD + EC11 rotary encoder (or optional buttons).
+//  + microSD module + EC11 rotary encoder, or 3 push buttons (mini_buttons).
 //
 //  Brings full feature parity with the 2.8" ESP32-S3 build:
 //   - Cached SD thumbnails (/mxplayer/thumbs/*.rt3) in a 3-slot RAM pool
@@ -29,6 +29,8 @@
 #include "AviPlayer.h"
 #include "AudioOut.h"
 #include "AviThumb.h"
+#include "Uplink.h"
+#include <soc/gpio_reg.h>
 
 #if defined(BOARD_MINI_ST7735)
 
@@ -39,6 +41,7 @@ static TFT_eSPI    tft = TFT_eSPI();
 static AviPlayer   player(&tft);
 static AudioOut    audio;
 static Preferences prefs;
+static Uplink      uplink;
 
 // ---------------------------------------------------------------------
 //  layout metrics (160x128)
@@ -96,6 +99,11 @@ static uint8_t zoomIdx        = 0;      // 0 FIT, 1 FILL, 2 1.5x
 static bool    showHints      = true;   // bottom hint bar (toggle in Menu / Settings)
 
 static uint32_t sdMountedHz   = 0;
+static bool     sdReady       = false;  // a card is mounted right now
+static uint32_t sdCapHz       = SD_SPI_HZ; // learned SD speed cap (NVS "sdhz")
+static uint64_t sdTotalB      = 0;      // cached: f_getfree can be slow
+static uint64_t sdFreeB       = 0;
+static bool     volDirty      = false;  // volume changed, NVS write pending
 static uint32_t lastActivity  = 0;
 static bool     screenAsleep  = false;
 static bool     pendingCardRecover = false;
@@ -114,7 +122,9 @@ static void loadSettings() {
     sortMode       = prefs.getUChar("sort", 0);
     zoomIdx        = prefs.getUChar("zoom", 0);
     showHints      = prefs.getBool("hints", true);
+    sdCapHz        = prefs.getUInt("sdhz", SD_SPI_HZ);
     prefs.end();
+    if (sdCapHz > SD_SPI_HZ || sdCapHz < SD_SPI_HZ_MIN) sdCapHz = SD_SPI_HZ;
     if (brightness < 25) brightness = 25;
     if (volume > 100) volume = 100;
     if (hideSec != 5 && hideSec != 10 && hideSec != 20) hideSec = 10;
@@ -204,7 +214,10 @@ static volatile uint32_t encEdges    = 0;
 static bool              g_encoder   = false;
 static Ev                g_injectedEv = EV_NONE;
 
-static const int8_t ENC_TBL[16] = {
+// DRAM_ATTR + raw register reads: the ISR is registered IRAM-safe, so it
+// can fire while flash cache is off (NVS write). Touching flash then (a
+// const table or digitalRead) is a crash.
+static DRAM_ATTR const int8_t ENC_TBL[16] = {
      0, -1,  1,  0,
      1,  0,  0, -1,
     -1,  0,  0,  1,
@@ -212,7 +225,8 @@ static const int8_t ENC_TBL[16] = {
 };
 
 static void IRAM_ATTR encISR() {
-    uint8_t cur = (uint8_t)((digitalRead(PIN_ENC_A) << 1) | digitalRead(PIN_ENC_B));
+    const uint32_t in = REG_READ(GPIO_IN_REG);
+    uint8_t cur = (uint8_t)((((in >> PIN_ENC_A) & 1u) << 1) | ((in >> PIN_ENC_B) & 1u));
     if (cur == encPrev) return;
     encAcc += ENC_TBL[((encPrev << 2) | cur) & 0x0F];
     encPrev = cur;
@@ -229,9 +243,6 @@ static void IRAM_ATTR encISR() {
 struct Btn { uint8_t pin; bool last; uint32_t at; };
 static Btn bBack{PIN_BTN_BACK, false, 0};
 static Btn bPlay{PIN_BTN_PLAY, false, 0};
-static Btn bUp{PIN_BTN_UP, false, 0};
-static Btn bDown{PIN_BTN_DOWN, false, 0};
-static Btn bSel{PIN_BTN_SEL, false, 0};
 
 static bool btnPressed(Btn &b) {
     bool now = digitalRead(b.pin) == LOW;
@@ -251,7 +262,7 @@ static uint32_t swDebounceAt = 0;
 static uint32_t swDownAt = 0;
 
 static void inputInit() {
-#ifdef MINI_INPUT_ENCODER
+#if defined(MINI_INPUT_ENCODER) && !defined(MINI_INPUT_BUTTONS)
     g_encoder = true;
     pinMode(PIN_ENC_A, INPUT_PULLUP);
     pinMode(PIN_ENC_B, INPUT_PULLUP);
@@ -265,18 +276,41 @@ static void inputInit() {
     pinMode(PIN_BTN_PLAY, INPUT_PULLUP);
 #endif
 #else
+    // 3-button build: Up / Down / OK, each to GND. Hold OK = Back.
     g_encoder = false;
     pinMode(PIN_BTN_UP, INPUT_PULLUP);
     pinMode(PIN_BTN_DOWN, INPUT_PULLUP);
     pinMode(PIN_BTN_SEL, INPUT_PULLUP);
-    pinMode(PIN_BTN_BACK, INPUT_PULLUP);
+    swLastRaw = digitalRead(PIN_BTN_SEL);
 #endif
+}
+
+// Up / Down with auto-repeat: one step on press, then after 420 ms held a
+// step every 120 ms, speeding to 60 ms after 1.5 s (long lists, volume).
+struct RepBtn { uint8_t pin; bool down; uint32_t edgeAt; uint32_t downAt; uint32_t nextAt; };
+static RepBtn rUp{PIN_BTN_UP, false, 0, 0, 0};
+static RepBtn rDown{PIN_BTN_DOWN, false, 0, 0, 0};
+
+static bool repPressed(RepBtn &b) {
+    bool now = digitalRead(b.pin) == LOW;
+    uint32_t ms = millis();
+    if (now != b.down && ms - b.edgeAt > 25) {
+        b.edgeAt = ms;
+        b.down = now;
+        if (now) { b.downAt = ms; b.nextAt = ms + 420; return true; }
+        return false;
+    }
+    if (b.down && (int32_t)(ms - b.nextAt) >= 0) {
+        b.nextAt = ms + ((ms - b.downAt) > 1500 ? 60 : 120);
+        return true;
+    }
+    return false;
 }
 
 // Short press fires on release (< 550 ms). Hold fires immediately at 550 ms
 // so the user feels instant feedback without having to guess when to release.
 static Ev pollEncoderSwitch() {
-    uint8_t raw = digitalRead(PIN_ENC_SW);
+    uint8_t raw = digitalRead(g_encoder ? PIN_ENC_SW : PIN_BTN_SEL);
     uint32_t ms = millis();
 
     if (raw != swLastRaw && (ms - swDebounceAt) >= 25) {
@@ -324,11 +358,20 @@ static Ev readEventRaw() {
 #endif
         return EV_NONE;
     }
-    if (btnPressed(bUp)) return EV_UP;
-    if (btnPressed(bDown)) return EV_DOWN;
-    if (btnPressed(bSel)) return EV_SELECT;
-    if (btnPressed(bBack)) return EV_BACK;
-    return EV_NONE;
+    if (repPressed(rUp)) return EV_UP;
+    if (repPressed(rDown)) return EV_DOWN;
+    return pollEncoderSwitch();        // OK: tap = select, hold = back
+}
+
+// Take every queued encoder detent at once (+ = down). Lets fast spins
+// move several rows / seconds per redraw instead of lagging behind.
+static int drainDetents() {
+    if (!g_encoder) return 0;
+    noInterrupts();
+    int32_t d = encDetents;
+    encDetents = 0;
+    interrupts();
+    return (int)d;
 }
 
 static Ev readEvent() {
@@ -357,29 +400,53 @@ static Entry files[MAX_FILES];
 static int   fileCount    = 0;
 static int   currentIndex = -1;
 
+// One extra slot over the visible rows, so scrolling by one row reuses the
+// two thumbnails still on screen instead of reloading all three from SD.
+static const int TH_SLOTS = M_ROWS + 1;
 struct ThumbSlot {
     int          fileIdx = -1;
     uint16_t     px[M_TH_W * M_TH_H];
     lv_img_dsc_t dsc;
     bool         valid = false;
+    uint32_t     used = 0;
 };
-static ThumbSlot thumbSlots[M_ROWS];
+static ThumbSlot thumbSlots[TH_SLOTS];
+static uint32_t  thumbClock = 0;
+static int       g_top = 0;   // first visible library row (declared early for the cache)
 
 static void clearThumbSlots() {
-    for (int i = 0; i < M_ROWS; i++) {
+    for (int i = 0; i < TH_SLOTS; i++) {
         thumbSlots[i].fileIdx = -1;
         thumbSlots[i].valid = false;
+        thumbSlots[i].used = 0;
         memset(&thumbSlots[i].dsc, 0, sizeof(lv_img_dsc_t));
     }
 }
 
-static const lv_img_dsc_t *thumbForSlot(int slot, int fileIdx) {
-    if (slot < 0 || slot >= M_ROWS || fileIdx < 0 || fileIdx >= fileCount) return nullptr;
-    ThumbSlot &s = thumbSlots[slot];
-    if (s.fileIdx == fileIdx && s.valid) return &s.dsc;
+static const lv_img_dsc_t *thumbFor(int fileIdx) {
+    if (fileIdx < 0 || fileIdx >= fileCount) return nullptr;
+    thumbClock++;
+    // hit (a slot that tried and failed is a hit too: do not hammer the card)
+    for (int i = 0; i < TH_SLOTS; i++) {
+        if (thumbSlots[i].fileIdx == fileIdx) {
+            thumbSlots[i].used = thumbClock;
+            return thumbSlots[i].valid ? &thumbSlots[i].dsc : nullptr;
+        }
+    }
+    // victim: least recently used slot that is not on screen
+    int victim = -1;
+    for (int i = 0; i < TH_SLOTS; i++) {
+        int f = thumbSlots[i].fileIdx;
+        bool visible = f >= g_top && f < g_top + M_ROWS;
+        if (visible) continue;
+        if (victim < 0 || thumbSlots[i].used < thumbSlots[victim].used) victim = i;
+    }
+    if (victim < 0) victim = fileIdx % TH_SLOTS;
 
+    ThumbSlot &s = thumbSlots[victim];
     s.fileIdx = fileIdx;
     s.valid = false;
+    s.used = thumbClock;
     Entry &e = files[fileIdx];
     if (!e.meta.ok) return nullptr;
 
@@ -432,7 +499,7 @@ static void sortEntries() {
 static void scanLibrary() {
     fileCount = 0;
     clearThumbSlots();
-    if (!SD.cardSize()) return;
+    if (!sdReady || !SD.cardSize()) return;
 
     File dir = SD.open("/");
     if (!dir) return;
@@ -477,30 +544,74 @@ static void buildThumbCache(lv_obj_t *bar) {
     }
 }
 
-static bool mountSD(bool preferSlow = false) {
+static void refreshSdSpace() {
+    if (!sdReady) { sdTotalB = sdFreeB = 0; return; }
+    sdTotalB = SD.totalBytes();
+    uint64_t used = SD.usedBytes();
+    sdFreeB = sdTotalB > used ? sdTotalB - used : 0;
+}
+
+// ---- SD speed ladder --------------------------------------------------
+// Highest rate first, then two steps, then the safe floor. A playback I/O
+// error steps the cap down one rung and stores it (NVS "sdhz"), so a bus
+// that cannot hold a rate glitches once, recovers, and never tries it again.
+static int sdRates(uint32_t *out) {
+    const uint32_t cand[4] = { SD_SPI_HZ, SD_SPI_HZ * 2 / 3, SD_SPI_HZ / 2, SD_SPI_HZ_MIN };
+    int n = 0;
+    uint32_t last = 0xFFFFFFFFu;
+    for (int i = 0; i < 4; i++) {
+        uint32_t c = cand[i] < SD_SPI_HZ_MIN ? SD_SPI_HZ_MIN : cand[i];
+        if (c > sdCapHz || c >= last) continue;
+        out[n++] = c;
+        last = c;
+    }
+    if (!n) out[n++] = SD_SPI_HZ_MIN;
+    return n;
+}
+
+static void sdStepDown(uint32_t fromHz) {
+    uint32_t r[4];
+    int n = sdRates(r);
+    for (int i = 0; i < n; i++) {
+        if (r[i] < fromHz) {
+            sdCapHz = r[i];
+            prefs.begin(NVS_NS, false);
+            prefs.putUInt("sdhz", sdCapHz);
+            prefs.end();
+            Serial.printf("sd: speed cap now %u kHz\n", (unsigned)(sdCapHz / 1000));
+            return;
+        }
+    }
+}
+
+// quiet = background hot-plug probe: one attempt, no log spam
+static bool mountSD(bool quiet = false) {
     pinMode(PIN_SD_CS, OUTPUT);
     digitalWrite(PIN_SD_CS, HIGH);
     pinMode(PIN_SPI_MISO, INPUT_PULLUP);
-    delay(20);
+    if (!quiet) delay(20);
 
-    const uint32_t fastFirst[2] = { SD_SPI_HZ, SD_SPI_HZ_MIN };
-    const uint32_t slowOnly[1]  = { SD_SPI_HZ_MIN };
-    const uint32_t *rates = preferSlow ? slowOnly : fastFirst;
-    const int n = preferSlow ? 1 : 2;
+    uint32_t rates[4];
+    int n = sdRates(rates);
+    if (quiet) n = 1;
     for (int i = 0; i < n; i++) {
         if (SD.begin(PIN_SD_CS, SPI, rates[i])) {
             sdMountedHz = rates[i];
+            sdReady = true;
             Serial.printf("SD ok at %u kHz: %llu MB\n", (unsigned)(rates[i] / 1000),
                           SD.cardSize() / (1024ULL * 1024ULL));
             if (!SD.exists("/mxplayer")) SD.mkdir("/mxplayer");
             if (!SD.exists("/mxplayer/thumbs")) SD.mkdir("/mxplayer/thumbs");
+            refreshSdSpace();
             return true;
         }
-        Serial.printf("SD %u kHz failed\n", (unsigned)(rates[i] / 1000));
+        if (!quiet) Serial.printf("SD %u kHz failed\n", (unsigned)(rates[i] / 1000));
         SD.end();
-        delay(40);
+        if (!quiet) delay(40);
     }
     sdMountedHz = 0;
+    sdReady = false;
+    sdTotalB = sdFreeB = 0;
     return false;
 }
 
@@ -532,11 +643,10 @@ static const char *zoomName() {
 // ---------------------------------------------------------------------
 //  UI modes & navigation state
 // ---------------------------------------------------------------------
-enum Mode { M_SPLASH, M_LIBRARY, M_MENU, M_DELETE, M_RESUME, M_SETTINGS, M_MESSAGE, M_PLAYER };
+enum Mode { M_SPLASH, M_LIBRARY, M_MENU, M_DELETE, M_RESUME, M_SETTINGS, M_MESSAGE, M_PLAYER, M_NOCARD };
 static Mode g_mode = M_SPLASH;
 
 static int  g_sel = 0;
-static int  g_top = 0;
 static int  g_menuSel = 0;
 static int  g_dlgSel = 0;      // 0/1 inside confirm/resume dialogs
 static int  g_dlgIdx = -1;
@@ -731,7 +841,10 @@ static lv_obj_t *showSplash() {
     return bar;
 }
 
+static void buildNoCard();
+
 static void buildLibrary() {
+    if (!sdReady) { buildNoCard(); return; }
     g_mode = M_LIBRARY;
     resetScreen();
 
@@ -768,7 +881,7 @@ static void buildLibrary() {
         lv_obj_set_style_text_font(s, &lv_font_montserrat_10, 0);
         lv_obj_align(s, LV_ALIGN_CENTER, 0, 24);
 
-        drawFooter(g_encoder ? "Press: Retry  Hold: Menu" : "Sel: Retry  Back: Menu");
+        drawFooter(g_encoder ? "Press: Retry  Hold: Menu" : "OK: Retry  Hold OK: Menu");
         lv_refr_now(nullptr);
         return;
     }
@@ -788,6 +901,7 @@ static void buildLibrary() {
         lv_obj_set_pos(row, 3, startY + i * rowH);
         lv_obj_set_size(row, rowW, cardH);
         styleCard(row, active);
+        lv_obj_set_style_clip_corner(row, true, 0);
 
         // Thumbnail well with crisp spacing from focus bar & border
         lv_obj_t *well = lv_obj_create(row);
@@ -802,7 +916,7 @@ static void buildLibrary() {
         lv_obj_set_style_clip_corner(well, true, 0);
         lv_obj_clear_flag(well, LV_OBJ_FLAG_SCROLLABLE);
 
-        const lv_img_dsc_t *td = thumbForSlot(i, idx);
+        const lv_img_dsc_t *td = thumbFor(idx);
         if (td) {
             lv_obj_t *img = lv_img_create(well);
             lv_img_set_src(img, td);
@@ -815,16 +929,16 @@ static void buildLibrary() {
             lv_obj_center(ph);
         }
 
-        // Title (scrolls only when selected)
+        // Title — explicit single-line height prevents LVGL 8 wrapping onto meta row
         int textX = 6 + M_TH_W + 6;
         int textW = rowW - textX - 5;
         int titleY = showHints ? 1 : 3;
-        int metaY  = showHints ? 15 : 18;
+        int metaY  = showHints ? 15 : 19;
         lv_obj_t *nm = mkLabel(row, e.name.c_str(), T_TEXT, &lv_font_montserrat_12, textX, titleY);
-        lv_obj_set_width(nm, textW);
+        lv_obj_set_size(nm, textW, 14);
         lv_label_set_long_mode(nm, active ? LV_LABEL_LONG_SCROLL_CIRCULAR : LV_LABEL_LONG_DOT);
 
-        // Meta line: ASCII only so Montserrat 10 never draws missing-glyph boxes
+        // Meta line: explicit single-line height + ASCII separator (no missing glyphs)
         char sz[12], tm[12], meta[40];
         fmtShortSize(sz, sizeof(sz), e.size);
         if (e.meta.durSec > 0 && e.meta.width > 0) {
@@ -837,7 +951,7 @@ static void buildLibrary() {
             snprintf(meta, sizeof(meta), "%s", sz);
         }
         lv_obj_t *ml = mkLabel(row, meta, active ? T_ACCENT : T_SUB, &lv_font_montserrat_10, textX, metaY);
-        lv_obj_set_width(ml, textW);
+        lv_obj_set_size(ml, textW, 11);
         lv_label_set_long_mode(ml, LV_LABEL_LONG_DOT);
     }
 
@@ -864,7 +978,7 @@ static void buildLibrary() {
         lv_obj_set_style_radius(th, 1, 0);
     }
 
-    drawFooter(g_encoder ? "Turn | OK | Hold: Menu" : "Up/Dn | OK | Back: Menu");
+    drawFooter(g_encoder ? "Turn | OK | Hold: Menu" : "Up/Dn | OK | Hold: Menu");
     lv_refr_now(nullptr);
 }
 
@@ -894,6 +1008,52 @@ static void buildMessage(const char *title, const char *detail, bool retrySD) {
     lv_obj_align(d, LV_ALIGN_CENTER, 0, 10);
 
     drawFooter(retrySD ? "Press: Retry SD card" : "Press: Continue");
+    lv_refr_now(nullptr);
+}
+
+// ---------------------------------------------------------------------
+//  no card: hot-plug wait screen. loop() keeps probing the slot and loads
+//  the library by itself the moment a card answers - no restart needed.
+// ---------------------------------------------------------------------
+static void buildNoCard() {
+    g_mode = M_NOCARD;
+    resetScreen();
+    drawHeader(APP_NAME, "No card");
+
+    lv_obj_t *ic = lv_label_create(lv_scr_act());
+    lv_label_set_text(ic, LV_SYMBOL_SD_CARD);
+    lv_obj_set_style_text_color(ic, T_ACCENT, 0);
+    lv_obj_set_style_text_font(ic, &lv_font_montserrat_20, 0);
+    lv_obj_align(ic, LV_ALIGN_TOP_MID, 0, M_HEAD_H + 10);
+
+    lv_obj_t *t = lv_label_create(lv_scr_act());
+    lv_label_set_text(t, "Insert SD card");
+    lv_obj_set_style_text_color(t, T_TEXT, 0);
+    lv_obj_set_style_text_font(t, &lv_font_montserrat_12, 0);
+    lv_obj_align(t, LV_ALIGN_TOP_MID, 0, M_HEAD_H + 38);
+
+    lv_obj_t *s = lv_label_create(lv_scr_act());
+    lv_label_set_text(s, "FAT32 with .avi files");
+    lv_obj_set_style_text_color(s, T_SUB, 0);
+    lv_obj_set_style_text_font(s, &lv_font_montserrat_10, 0);
+    lv_obj_align(s, LV_ALIGN_TOP_MID, 0, M_HEAD_H + 56);
+
+    // small live spinner + "waiting" so it is obvious the slot is watched
+    lv_obj_t *sp = lv_spinner_create(lv_scr_act(), 1000, 60);
+    lv_obj_set_size(sp, 12, 12);
+    lv_obj_set_style_arc_width(sp, 2, LV_PART_MAIN);
+    lv_obj_set_style_arc_color(sp, T_SURFACE2, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(sp, 2, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(sp, T_ACCENT, LV_PART_INDICATOR);
+    lv_obj_align(sp, LV_ALIGN_TOP_MID, -38, M_HEAD_H + 74);
+
+    lv_obj_t *w = lv_label_create(lv_scr_act());
+    lv_label_set_text(w, "Waiting for card");
+    lv_obj_set_style_text_color(w, T_SUB, 0);
+    lv_obj_set_style_text_font(w, &lv_font_montserrat_10, 0);
+    lv_obj_align(w, LV_ALIGN_TOP_MID, 8, M_HEAD_H + 74);
+
+    drawFooter("Auto-detect | Hold: Menu");
     lv_refr_now(nullptr);
 }
 
@@ -930,7 +1090,7 @@ static void buildMenu() {
                 &lv_font_montserrat_10, 8, 1);
     }
 
-    drawFooter("Turn | OK | Hold: Back");
+    drawFooter(g_encoder ? "Turn | OK | Hold: Back" : "Up/Dn | OK | Hold: Back");
     lv_refr_now(nullptr);
 }
 
@@ -949,7 +1109,7 @@ static void buildConfirmDlg(bool isResume) {
     styleCard(card, false);
 
     lv_obj_t *nm = mkLabel(card, fname, T_TEXT, &lv_font_montserrat_12, 8, 6);
-    lv_obj_set_width(nm, SCR_W - 28);
+    lv_obj_set_size(nm, SCR_W - 28, 15);
     lv_label_set_long_mode(nm, LV_LABEL_LONG_SCROLL_CIRCULAR);
 
     char line[40];
@@ -985,16 +1145,18 @@ static void buildConfirmDlg(bool isResume) {
         lv_obj_center(bl);
     }
 
-    drawFooter("Turn | OK | Hold: Cancel");
+    drawFooter(g_encoder ? "Turn | OK | Hold: Cancel" : "Up/Dn | OK | Hold: Cancel");
     lv_refr_now(nullptr);
 }
 
 static bool deleteFileAt(int idx) {
     if (idx < 0 || idx >= fileCount) return false;
     String name = files[idx].name;
+    uint32_t sz = files[idx].size;
     bool ok = SD.remove(("/" + name).c_str());
     Serial.printf("delete: %s -> %s\n", name.c_str(), ok ? "ok" : "failed");
     if (ok) {
+        sdFreeB += sz;
         AviThumb::removeCache(name.c_str());
         for (int i = idx; i < fileCount - 1; i++) files[i] = files[i + 1];
         fileCount--;
@@ -1054,6 +1216,26 @@ static void buildSettings() {
     const int startY = M_HEAD_H + 23;
     const int rowStep = showHints ? 24 : 27;
     const int rowCardH = showHints ? 21 : 24;
+    const bool scrolls = count > 3;
+    const int rowW = scrolls ? SCR_W - 10 : SCR_W - 6;
+
+    if (scrolls) {   // same slim track as the library, so hidden rows are discoverable
+        int trackH = 3 * rowStep - (rowStep - rowCardH);
+        int thumbH = (trackH * 3) / count;
+        int thumbY = startY + ((trackH - thumbH) * top) / (count - 3);
+        lv_obj_t *tr = lv_obj_create(lv_scr_act());
+        lv_obj_set_pos(tr, SCR_W - 4, startY);
+        lv_obj_set_size(tr, 2, trackH);
+        lv_obj_set_style_bg_color(tr, T_LINE, 0);
+        lv_obj_set_style_border_width(tr, 0, 0);
+        lv_obj_set_style_radius(tr, 1, 0);
+        lv_obj_t *th = lv_obj_create(lv_scr_act());
+        lv_obj_set_pos(th, SCR_W - 4, thumbY);
+        lv_obj_set_size(th, 2, thumbH);
+        lv_obj_set_style_bg_color(th, T_ACCENT, 0);
+        lv_obj_set_style_border_width(th, 0, 0);
+        lv_obj_set_style_radius(th, 1, 0);
+    }
 
     for (int vi = 0; vi < 3 && (top + vi) < count; vi++) {
         int r = top + vi;
@@ -1062,7 +1244,7 @@ static void buildSettings() {
 
         lv_obj_t *row = lv_obj_create(lv_scr_act());
         lv_obj_set_pos(row, 3, startY + vi * rowStep);
-        lv_obj_set_size(row, SCR_W - 6, rowCardH);
+        lv_obj_set_size(row, rowW, rowCardH);
         styleCard(row, focus, edit);
 
         const char *k = "";
@@ -1089,12 +1271,10 @@ static void buildSettings() {
             }
         } else {
             if (r == 0) {
-                k = "SD card";
-                uint64_t tot = SD.totalBytes();
-                uint64_t used = SD.usedBytes();
-                uint64_t freeB = tot > used ? tot - used : 0;
-                snprintf(v, sizeof(v), "%.1f/%.1fG",
-                         freeB / (1024.0 * 1024.0 * 1024.0), tot / (1024.0 * 1024.0 * 1024.0));
+                k = "SD free";
+                if (!sdReady) snprintf(v, sizeof(v), "No card");
+                else snprintf(v, sizeof(v), "%.1f/%.1fG",
+                              sdFreeB / (1024.0 * 1024.0 * 1024.0), sdTotalB / (1024.0 * 1024.0 * 1024.0));
             } else if (r == 1) {
                 k = "Version";
                 snprintf(v, sizeof(v), "%s mini", APP_VERSION);
@@ -1131,9 +1311,9 @@ static void buildSettings() {
         lv_obj_align(vl, LV_ALIGN_RIGHT_MID, -7, 0);
     }
 
-    if (g_setEdit)         drawFooter("Turn: Adjust | OK: Save");
-    else if (g_setRow < 0) drawFooter("Turn: Tab | OK | Hold: Exit");
-    else                   drawFooter("Turn | OK | Hold: Tabs");
+    if (g_setEdit)         drawFooter(g_encoder ? "Turn: Adjust | OK: Save" : "Up/Dn: Adjust | OK: Save");
+    else if (g_setRow < 0) drawFooter(g_encoder ? "Turn: Tab | OK | Hold: Exit" : "Up/Dn: Tab | OK | Hold: Exit");
+    else                   drawFooter(g_encoder ? "Turn | OK | Hold: Tabs" : "Up/Dn | OK | Hold: Tabs");
     lv_refr_now(nullptr);
 }
 
@@ -1148,6 +1328,10 @@ static void applyDefaults() {
     saveU8("hide", hideSec);      saveU8("sleep", sleepMin);
     saveBool("son", sleepOn);     saveU8("zoom", zoomIdx);
     saveU8("sort", sortMode);     saveBool("hints", showHints);
+    sdCapHz = SD_SPI_HZ;          // forget a learned SD speed cap too
+    prefs.begin(NVS_NS, false);
+    if (prefs.isKey("sdhz")) prefs.remove("sdhz");
+    prefs.end();
     applyBrightness();
     audio.setVolume(volume);
     audio.setBoost(boostOn);
@@ -1305,9 +1489,11 @@ static void mIconZoom(int cx, int cy, uint16_t c) {
     tft.drawFastVLine(cx + 4, cy + 1, 3, c);
 }
 
+// Toasts live in the video band (18..81), never on the title bar, so the
+// file name and the toast can no longer overlap.
 static void drawStatusPill(const char *txt) {
     const int pw = 56, ph = 18;
-    const int px = (SCR_W - pw) / 2, py = 10;
+    const int px = (SCR_W - pw) / 2, py = 40;
     tft.fillRoundRect(px, py, pw, ph, 5, RC_PANEL2);
     tft.drawRoundRect(px, py, pw, ph, 5, RC_LINE);
     tft.setTextDatum(MC_DATUM);
@@ -1328,36 +1514,47 @@ static void drawPlayerOverlay() {
     pTitleW = tft.textWidth(nm, 1);
     drawMiniTitle();
 
-    // Bottom bar (82..127)
+    // Bottom panel 82..127, three bands that never share a pixel:
+    //   85..95  seek track + knob     97..105 times     108..125 buttons
     tft.fillRect(0, 82, SCR_W, 46, RC_PANEL);
     tft.drawFastHLine(0, 82, SCR_W, RC_LINE);
 
-    // Progress / seek track
     float pos = player.position();
     float dur = player.duration();
     float p = (dur > 0.01f) ? (pos / dur) : 0.0f;
-    if (p < 0) p = 0; if (p > 1) p = 1;
+    if (p < 0) p = 0;
+    if (p > 1) p = 1;
 
-    const int bx = 6, bw = SCR_W - 12, by = 89;
-    if (pScrubbing) tft.drawRoundRect(bx - 2, by - 3, bw + 4, 10, 3, RC_ACCENT);
+    // track inset by the knob radius so the knob never leaves the panel
+    const int bx = 8, bw = SCR_W - 16, by = 88;
     tft.fillRoundRect(bx, by, bw, 4, 2, RC_TRACK);
     int fw = (int)(bw * p);
     if (fw > 2) tft.fillRoundRect(bx, by, fw, 4, 2, RC_ACCENT);
-    tft.fillCircle(bx + fw, by + 2, 4, pScrubbing ? RC_ACCENT : RC_TEXT);
+    if (pScrubbing) {
+        tft.fillCircle(bx + fw, by + 2, 5, RC_ACCENT);
+        tft.fillCircle(bx + fw, by + 2, 2, RC_TEXT);
+    } else {
+        tft.fillCircle(bx + fw, by + 2, 4, RC_TEXT);
+    }
 
     char t1[12], t2[12];
     fmtTime(t1, sizeof(t1), pos);
     fmtTime(t2, sizeof(t2), dur);
     tft.setTextDatum(ML_DATUM);
     tft.setTextColor(pScrubbing ? RC_ACCENT : RC_SUB, RC_PANEL);
-    tft.drawString(pScrubbing ? (String("SEEK ") + t1).c_str() : t1, 6, 100, 1);
+    tft.drawString(t1, 6, 101, 1);
+    if (pScrubbing) {
+        tft.setTextDatum(MC_DATUM);
+        tft.setTextColor(RC_ACCENT, RC_PANEL);
+        tft.drawString(g_encoder ? "TURN TO SEEK" : "UP/DN TO SEEK", SCR_W / 2, 101, 1);
+    }
     tft.setTextDatum(MR_DATUM);
     tft.setTextColor(RC_SUB, RC_PANEL);
-    tft.drawString(t2, SCR_W - 6, 100, 1);
+    tft.drawString(t2, SCR_W - 6, 101, 1);
     tft.setTextDatum(TL_DATUM);
 
     // Control strip (6 vector-icon buttons across 154 px, full symmetrical row)
-    const int btnY = 107, btnH = 18, btnW = 24, gap = 2;
+    const int btnY = 108, btnH = 18, btnW = 24, gap = 2;
     const int startX = 3;
     for (int i = 0; i < C_COUNT; i++) {
         int x = startX + i * (btnW + gap);
@@ -1387,21 +1584,66 @@ static void drawPausedBadge() {
     pPausedBadge = true;
 }
 
+// Info pill: volume on top, playback progress below. Turning the knob is
+// the only way to see where you are without pausing, so it shows both.
+//   py+4..py+12 "VOL n%" + volume bar | py+18 progress bar | py+25..33 times
 static void drawVolPill() {
-    const int pw = 76, ph = 20;
-    const int px = (SCR_W - pw) / 2, py = 10;
-    tft.fillRoundRect(px, py, pw, ph, 5, RC_PANEL2);
-    tft.drawRoundRect(px, py, pw, ph, 5, RC_LINE);
+    const int pw = 132, ph = 38;
+    const int px = (SCR_W - pw) / 2, py = 4;
+    // While video runs, every frame repaints the panel; the hole makes the
+    // decoder skip this rectangle so the pill is actually visible.
+    if (!pOverlay) player.setOsdHole(px, py, pw, ph);
+    tft.fillRoundRect(px, py, pw, ph, 6, RC_PANEL2);
+    tft.drawRoundRect(px, py, pw, ph, 6, RC_LINE);
+
     char txt[16];
     snprintf(txt, sizeof(txt), "VOL %u%%", (unsigned)volume);
-    tft.setTextDatum(MC_DATUM);
+    tft.setTextDatum(ML_DATUM);
     tft.setTextColor(RC_TEXT, RC_PANEL2);
-    tft.drawString(txt, SCR_W / 2, py + 7, 1);
-    tft.fillRoundRect(px + 8, py + 13, pw - 16, 3, 1, RC_TRACK);
-    int fw = ((pw - 16) * volume) / 100;
-    if (fw > 1) tft.fillRoundRect(px + 8, py + 13, fw, 3, 1, RC_ACCENT);
+    tft.drawString(txt, px + 7, py + 8, 1);
+    const int vx = px + 58, vw = pw - 58 - 8;
+    tft.fillRoundRect(vx, py + 7, vw, 3, 1, RC_TRACK);
+    int vf = (vw * volume) / 100;
+    if (vf > 1) tft.fillRoundRect(vx, py + 7, vf, 3, 1, RC_ACCENT);
+
+    float pos = player.position(), dur = player.duration();
+    float p = dur > 0.01f ? pos / dur : 0.0f;
+    if (p < 0) p = 0;
+    if (p > 1) p = 1;
+    const int bx = px + 7, bw = pw - 14;
+    tft.fillRoundRect(bx, py + 17, bw, 3, 1, RC_TRACK);
+    int pf = (int)(bw * p);
+    if (pf > 1) tft.fillRoundRect(bx, py + 17, pf, 3, 1, RC_TEXT);
+
+    char t1[12], t2[12];
+    fmtTime(t1, sizeof(t1), pos);
+    fmtTime(t2, sizeof(t2), dur);
+    tft.setTextColor(RC_SUB, RC_PANEL2);
+    tft.drawString(t1, bx, py + 29, 1);
+    tft.setTextDatum(MR_DATUM);
+    tft.drawString(t2, bx + bw, py + 29, 1);
     tft.setTextDatum(TL_DATUM);
-    pVolPillAt = millis() + 1200;
+    pVolPillAt = millis() + 1500;
+}
+
+static void drawPausedBadge();
+static void drawPlayerOverlay();
+
+static void flushVolume() {
+    if (volDirty) { saveU8("vol", volume); volDirty = false; }
+}
+
+// Pill / toast timed out: give the pixels back to the video and repaint
+// whatever chrome belongs there.
+static void expirePill() {
+    pVolPillAt = 0;
+    player.clearOsdHole();
+    flushVolume();
+    if (!player.isOpen()) return;
+    if (player.playing() && !pOverlay) return;    // next frame repaints it
+    player.redraw();
+    if (pOverlay) drawPlayerOverlay();
+    else if (pPausedBadge) drawPausedBadge();
 }
 
 static void savePosition() {
@@ -1416,7 +1658,11 @@ static void savePosition() {
 }
 
 static void showOverlay() {
-    if (pPausedBadge) { pPausedBadge = false; player.redraw(); }
+    bool hadPill = pVolPillAt != 0;   // part of it sits in the video band
+    player.clearOsdHole();
+    pVolPillAt = 0;
+    flushVolume();
+    if (pPausedBadge || hadPill) { pPausedBadge = false; player.redraw(); }
     pOverlay = true;
     pScrubbing = false;
     pFocus = C_PLAY;
@@ -1438,8 +1684,29 @@ static void resumePlayback() {
     pScrubbing = false;
     pPausedBadge = false;
     pVolPillAt = 0;
+    player.clearOsdHole();
     player.redraw();
     player.play();
+}
+
+// Opening a long clip reads its whole index; show something meanwhile so a
+// press never looks ignored.
+static void drawLoading(const char *name) {
+    tft.fillScreen(RC_BG);
+    const int cx = SCR_W / 2, cy = SCR_H / 2 - 8;
+    tft.fillRoundRect(cx - 14, cy - 14, 28, 28, 7, RC_ACCENT);
+    tft.fillTriangle(cx - 4, cy - 7, cx - 4, cy + 7, cx + 7, cy, RC_BG);
+    tft.setTextDatum(MC_DATUM);
+    tft.setTextColor(RC_TEXT, RC_BG);
+    tft.drawString("Loading", cx, cy + 26, 2);
+    String n = name;
+    if (tft.textWidth(n, 1) > SCR_W - 12) {
+        while (n.length() > 3 && tft.textWidth(n + "..", 1) > SCR_W - 12) n.remove(n.length() - 1);
+        n += "..";
+    }
+    tft.setTextColor(RC_SUB, RC_BG);
+    tft.drawString(n, cx, cy + 44, 1);
+    tft.setTextDatum(TL_DATUM);
 }
 
 static void startVideo(int idx, float startAt = 0.0f) {
@@ -1450,10 +1717,12 @@ static void startVideo(int idx, float startAt = 0.0f) {
     pPausedBadge = false;
     pScrubbing = false;
     pVolPillAt = 0;
+    player.clearOsdHole();
 
     // Free LVGL screen objects while playing so classic ESP32 gets maximum
     // contiguous DRAM for audio ring buffer + DMA + video buffers.
     resetScreen();
+    drawLoading(files[idx].name.c_str());
 
     // Start audio first on unfragmented DRAM so ring buffer + DMA always succeed.
     bool audioOk = audio.begin(22050, 1);
@@ -1461,6 +1730,12 @@ static void startVideo(int idx, float startAt = 0.0f) {
     String path = "/" + files[idx].name;
     gLoopPhase = 5;
     bool opened = player.open(path.c_str());
+    if (!opened && player.ioError()) {
+        // Retry once after a brief pause in case the shared SPI bus glitched.
+        delay(60);
+        player.close();
+        opened = player.open(path.c_str());
+    }
     gLoopPhase = 1;
     if (!opened) {
         bool card = player.ioError();
@@ -1525,10 +1800,12 @@ static void requestPlay(int idx) {
 
 static void exitPlayer() {
     savePosition();
+    flushVolume();
     pOverlay = false;
     pPausedBadge = false;
     pScrubbing = false;
     pVolPillAt = 0;
+    player.clearOsdHole();
     audio.end();
     player.close();
     buildLibrary();
@@ -1553,8 +1830,43 @@ static void jumpFile(int dir) {
     int n = stepIndex(dir, true);
     if (n < 0) return;
     savePosition();
-    audio.end();
+    audio.flush();          // keep I2S + ring alive: no re-install, no heap churn
     startVideo(n, 0.0f);
+}
+
+static void onCardLost();
+
+// A read error mid-clip is usually the bus, not the card: step the SD clock
+// down, remount, and carry on from where it stopped. Bounded to 3 tries in
+// 30 s so a really dead card still ends up on the error / no-card screen.
+static uint32_t ioWin = 0;
+static uint8_t  ioTries = 0;
+
+static bool recoverPlayback() {
+    if (currentIndex < 0 || currentIndex >= fileCount) return false;
+    uint32_t now = millis();
+    if (now - ioWin > 30000) { ioWin = now; ioTries = 0; }
+    if (++ioTries > 3) return false;
+
+    int idx = currentIndex;
+    String name = files[idx].name;
+    float at = player.position() - 1.0f;
+    if (at < 0) at = 0;
+    Serial.printf("playback: card error at %.1f s (%u kHz) - recovering\n",
+                  at, (unsigned)(sdMountedHz / 1000));
+
+    gWatchdogArmed = false;
+    player.close();
+    audio.flush();
+    sdStepDown(sdMountedHz);
+    SD.end();
+    sdReady = false;
+    delay(150);
+    bool ok = mountSD();
+    gWatchdogArmed = true;
+    if (!ok || !SD.exists(("/" + name).c_str())) return false;
+    startVideo(idx, at);
+    return g_mode == M_PLAYER;
 }
 
 static void playerLoop() {
@@ -1564,32 +1876,28 @@ static void playerLoop() {
         gLoopPhase = 1;
         if (!ok) {
             if (player.ioError()) {
-                Serial.println("playback: card read error");
-                exitPlayer();
-                pendingCardRecover = true;
-                buildMessage("Card read error", "Reseat card and retry", true);
+                savePosition();                 // resume point survives whatever follows
+                if (recoverPlayback()) return;
+                if (g_mode == M_PLAYER) exitPlayer();
+                if (!sdReady) onCardLost();     // card is gone: hot-plug screen
+                else if (g_mode == M_LIBRARY) {
+                    pendingCardRecover = true;
+                    buildMessage("Card read error", "Reseat card and retry", true);
+                }
                 return;
             }
             savePosition();
             int n = loopMode ? stepIndex(+1, true) : stepIndex(+1, false);
-            if (n >= 0) { audio.end(); startVideo(n, 0.0f); }
+            if (n >= 0) { audio.flush(); startVideo(n, 0.0f); }
             else exitPlayer();
             return;
-        }
-        if (pVolPillAt && (int32_t)(millis() - pVolPillAt) >= 0) {
-            pVolPillAt = 0;
-            player.redraw();
         }
     } else if (pOverlay && !pScrubbing &&
                (millis() - pOverlayAt) > (uint32_t)hideSec * 1000UL) {
         hideOverlayPaused();
     }
 
-    if (pOverlay && pVolPillAt && (int32_t)(millis() - pVolPillAt) >= 0) {
-        pVolPillAt = 0;
-        player.redraw();
-        drawPlayerOverlay();
-    }
+    if (pVolPillAt && (int32_t)(millis() - pVolPillAt) >= 0) expirePill();
 
     // Marquee title inside paused overlay
     if (pOverlay && pTitleW > 132 && (int32_t)(millis() - pTitleNext) >= 0) {
@@ -1614,12 +1922,14 @@ static void playerLoop() {
             return;
         }
         if (e == EV_UP || e == EV_DOWN) {
-            int nv = (int)volume + ((e == EV_DOWN) ? 5 : -5);
+            int steps = ((e == EV_DOWN) ? 1 : -1) + drainDetents();
+            if (!g_encoder) steps = -steps;          // Up button = louder
+            int nv = (int)volume + steps * 5;
             if (nv < 0) nv = 0;
             if (nv > 100) nv = 100;
             volume = (uint8_t)nv;
             audio.setVolume(volume);
-            saveU8("vol", volume);
+            volDirty = true;        // written to NVS when the pill closes
             drawVolPill();
             return;
         }
@@ -1631,7 +1941,17 @@ static void playerLoop() {
 
     if (pScrubbing) {
         if (e == EV_UP || e == EV_DOWN) {
-            float step = (e == EV_DOWN) ? 5.0f : -5.0f;
+            // Accelerating scrub: quick turns grow the step 5 s -> 10 s -> 30 s,
+            // and every detent queued while the last frame decoded counts.
+            static uint32_t lastScrubMs = 0;
+            static int streak = 0;
+            uint32_t now = millis();
+            streak = (now - lastScrubMs < 220) ? streak + 1 : 0;
+            lastScrubMs = now;
+            float unit = streak >= 10 ? 30.0f : streak >= 4 ? 10.0f : 5.0f;
+            int steps = ((e == EV_DOWN) ? 1 : -1) + drainDetents();
+            if (!g_encoder) steps = -steps;          // Up button = forward
+            float step = unit * steps;
             float nt = player.position() + step;
             if (nt < 0) nt = 0;
             if (nt > player.duration()) nt = player.duration();
@@ -1681,17 +2001,45 @@ static void idleCheck() {
     if (millis() - lastActivity > (uint32_t)sleepMin * 60000UL) screenSleepNow();
 }
 
+// Card answered: build the library (thumbnail cache on the card means this
+// is quick after the first time) and show it.
+static void onCardMounted() {
+    gWatchdogArmed = false;
+    screenWake();
+    noteActivity();
+    scanLibrary();
+    Serial.printf("clips: %d found\n", fileCount);
+    buildThumbCache(nullptr);
+    if (g_sel >= fileCount) g_sel = fileCount ? fileCount - 1 : 0;
+    g_top = 0;
+    buildLibrary();
+    Serial.printf("CARD 1 %d\n", fileCount);   // unsolicited: the browser refreshes its list
+    gWatchdogArmed = true;
+}
+
+// Card gone: drop everything that points at it and wait for a new one.
+static void onCardLost() {
+    Serial.println("sd: card removed");
+    SD.end();
+    sdReady = false;
+    sdMountedHz = 0;
+    sdTotalB = sdFreeB = 0;
+    fileCount = 0;
+    currentIndex = -1;
+    clearThumbSlots();
+    Serial.println("CARD 0");                   // unsolicited: the browser greys its list
+    if (g_mode != M_PLAYER) buildNoCard();
+}
+
 static bool recoverCard() {
     gWatchdogArmed = false;
     Serial.println("sd: recovering");
     SD.end();
+    sdReady = false;
     delay(120);
-    bool ok = mountSD(sdMountedHz > SD_SPI_HZ_MIN);
-    if (ok) {
-        scanLibrary();
-        buildThumbCache(nullptr);
-        buildLibrary();
-    }
+    bool ok = mountSD();
+    if (ok) onCardMounted();
+    else onCardLost();
     gWatchdogArmed = true;
     return ok;
 }
@@ -1729,43 +2077,26 @@ static void playChime(uint16_t ms) {
 }
 
 // ---------------------------------------------------------------------
-//  USB serial upload ("put <size> <crc> <name>") + animated mini card
+//  USB serial upload (Uplink) + animated receiving card
 // ---------------------------------------------------------------------
-static File     upFile;
-static uint32_t upLeft = 0, upTotal = 0, upLastPrint = 0;
-static uint32_t upCrc = 0, upWantCrc = 0, upLastRx = 0, upHideAt = 0;
-static String   upName;
+static uint32_t upHideAt = 0;
 static int      upLastPct = -1;
+static bool     upLibDirty = false;     // library changed under an upload
 static lv_obj_t *upLayer = nullptr, *upBar = nullptr, *upPct = nullptr;
 static lv_obj_t *upBytes = nullptr, *upTitle = nullptr, *upSpin = nullptr;
-
-static uint32_t crc32Update(uint32_t crc, const uint8_t *p, size_t n) {
-    // 16-entry nibble table lives in flash (64 bytes), zero RAM cost, 4x faster than bitwise.
-    static const uint32_t TBL[16] = {
-        0x00000000u, 0x1DB71064u, 0x3B6E20C8u, 0x26D930ACu,
-        0x76DC4190u, 0x6B6B51F4u, 0x4DB26158u, 0x5005713Cu,
-        0xEDB88320u, 0xF00F9344u, 0xD6D6A3E8u, 0xCB61B38Cu,
-        0x9B64C2B0u, 0x86D3D2D4u, 0xA00AE278u, 0xBDBDF21Cu
-    };
-    crc = ~crc;
-    while (n--) {
-        crc ^= *p++;
-        crc = (crc >> 4) ^ TBL[crc & 0x0Fu];
-        crc = (crc >> 4) ^ TBL[crc & 0x0Fu];
-    }
-    return ~crc;
-}
 
 static void uploadUiClose() {
     if (upLayer) { lv_obj_del(upLayer); upLayer = nullptr; }
     upBar = upPct = upBytes = upTitle = upSpin = nullptr;
 }
 
-static void uploadUiOpen(const String &name, uint32_t total) {
+static void upOnOpen(const String &name, uint32_t total) {
     uploadUiClose();
     screenWake();
+    noteActivity();
     upLastPct = -1;
     upHideAt = 0;
+    gWatchdogArmed = false;   // card writes can block longer than a loop pass
 
     upLayer = lv_obj_create(lv_layer_top());
     lv_obj_set_size(upLayer, SCR_W, SCR_H);
@@ -1774,15 +2105,19 @@ static void uploadUiOpen(const String &name, uint32_t total) {
     lv_obj_set_style_bg_opa(upLayer, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(upLayer, 0, 0);
     lv_obj_set_style_radius(upLayer, 0, 0);
+    lv_obj_set_style_pad_all(upLayer, 0, 0);
     lv_obj_clear_flag(upLayer, LV_OBJ_FLAG_SCROLLABLE);
 
     lv_obj_t *card = lv_obj_create(upLayer);
-    lv_obj_set_size(card, 146, 108);
+    lv_obj_set_size(card, 148, 112);
     lv_obj_center(card);
     styleCard(card, false);
 
+    // Vertical bands inside the 112 px card (no two share pixels):
+    //   6..26 spinner | 30..45 title | 48..59 file | 66..71 bar
+    //   76..91 percent + ETA | 94..105 size + speed
     upSpin = lv_spinner_create(card, 900, 70);
-    lv_obj_set_size(upSpin, 22, 22);
+    lv_obj_set_size(upSpin, 20, 20);
     lv_obj_align(upSpin, LV_ALIGN_TOP_MID, 0, 6);
     lv_obj_set_style_arc_width(upSpin, 3, LV_PART_MAIN);
     lv_obj_set_style_arc_color(upSpin, T_SURFACE2, LV_PART_MAIN);
@@ -1793,20 +2128,20 @@ static void uploadUiOpen(const String &name, uint32_t total) {
     lv_label_set_text(upTitle, "Receiving video");
     lv_obj_set_style_text_font(upTitle, &lv_font_montserrat_12, 0);
     lv_obj_set_style_text_color(upTitle, T_TEXT, 0);
-    lv_obj_align(upTitle, LV_ALIGN_TOP_MID, 0, 32);
+    lv_obj_align(upTitle, LV_ALIGN_TOP_MID, 0, 30);
 
     lv_obj_t *fn = lv_label_create(card);
     lv_label_set_text(fn, name.c_str());
-    lv_obj_set_width(fn, 130);
+    lv_obj_set_size(fn, 132, 12);
     lv_label_set_long_mode(fn, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_align(fn, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(fn, &lv_font_montserrat_10, 0);
     lv_obj_set_style_text_color(fn, T_SUB, 0);
-    lv_obj_align(fn, LV_ALIGN_TOP_MID, 0, 50);
+    lv_obj_align(fn, LV_ALIGN_TOP_MID, 0, 48);
 
     upBar = lv_bar_create(card);
-    lv_obj_set_size(upBar, 122, 5);
-    lv_obj_align(upBar, LV_ALIGN_TOP_MID, 0, 68);
+    lv_obj_set_size(upBar, 124, 5);
+    lv_obj_align(upBar, LV_ALIGN_TOP_MID, 0, 66);
     lv_bar_set_range(upBar, 0, 100);
     lv_obj_set_style_bg_color(upBar, T_SURFACE2, LV_PART_MAIN);
     lv_obj_set_style_bg_color(upBar, T_ACCENT, LV_PART_INDICATOR);
@@ -1815,36 +2150,68 @@ static void uploadUiOpen(const String &name, uint32_t total) {
     lv_label_set_text(upPct, "0%");
     lv_obj_set_style_text_font(upPct, &lv_font_montserrat_12, 0);
     lv_obj_set_style_text_color(upPct, T_ACCENT, 0);
-    lv_obj_align(upPct, LV_ALIGN_TOP_MID, 0, 77);
+    lv_obj_align(upPct, LV_ALIGN_TOP_MID, 0, 76);
 
     upBytes = lv_label_create(card);
-    lv_label_set_text_fmt(upBytes, "0 / %u KB", (unsigned)(total / 1024));
+    char tb[32];
+    snprintf(tb, sizeof(tb), "0.0 / %.1f MB", total / 1048576.0f);
+    lv_label_set_text(upBytes, tb);
     lv_obj_set_style_text_font(upBytes, &lv_font_montserrat_10, 0);
     lv_obj_set_style_text_color(upBytes, T_SUB, 0);
-    lv_obj_align(upBytes, LV_ALIGN_TOP_MID, 0, 92);
+    lv_obj_align(upBytes, LV_ALIGN_TOP_MID, 0, 94);
 
     lv_refr_now(nullptr);
 }
 
-static uint32_t upLastUiMs = 0;
-
-static void uploadUiUpdate(bool force = false) {
-    if (!upLayer || !upBar || !upTotal) return;
-    uint32_t now = millis();
-    if (!force && (now - upLastUiMs) < 120) return;
-    uint32_t got = upTotal - upLeft;
-    int pct = (int)((uint64_t)got * 100 / upTotal);
-    if (!force && pct == upLastPct) return;
-    upLastUiMs = now;
-    upLastPct = pct;
+static void upOnProgress(uint32_t got, uint32_t total, uint32_t bps) {
+    if (!upLayer || !upBar || !total) return;
+    int pct = (int)((uint64_t)got * 100 / total);
     lv_bar_set_value(upBar, pct, LV_ANIM_OFF);
-    lv_label_set_text_fmt(upPct, "%d%%", pct);
-    lv_label_set_text_fmt(upBytes, "%u / %u KB",
-                          (unsigned)(got / 1024), (unsigned)(upTotal / 1024));
+    if (bps > 0 && got < total) {
+        uint32_t eta = (total - got) / bps;
+        lv_label_set_text_fmt(upPct, "%d%%   %u:%02u left", pct, (unsigned)(eta / 60), (unsigned)(eta % 60));
+    } else {
+        lv_label_set_text_fmt(upPct, "%d%%", pct);
+    }
+    char tb[40];   // libc snprintf: LVGL's formatter has no %f
+    snprintf(tb, sizeof(tb), "%.1f / %.1f MB  %u KB/s",
+             got / 1048576.0f, total / 1048576.0f, (unsigned)(bps / 1024));
+    lv_label_set_text(upBytes, tb);
+    upLastPct = pct;
+    noteActivity();
     lv_timer_handler();
 }
 
-static void uploadUiDone(bool ok, const char *msg) {
+// Add (or refresh) one entry instead of rescanning the whole card: a full
+// rescan probes every clip and stalled the next "put" in a batch upload.
+static void libraryAddFile(const String &name, uint32_t size) {
+    int slot = -1;
+    for (int i = 0; i < fileCount; i++) if (files[i].name == name) { slot = i; break; }
+    if (slot < 0) {
+        if (fileCount >= MAX_FILES) return;
+        slot = fileCount++;
+    }
+    Entry &e = files[slot];
+    e.name = name;
+    e.size = size;
+    e.meta = AviMeta();
+    File f = SD.open(("/" + name).c_str(), FILE_READ);
+    if (f) {
+        e.mtime = (uint32_t)f.getLastWrite();
+        AviThumb::probe(f, e.meta);
+        f.close();
+    }
+    AviThumb::removeCache(name.c_str());    // a replaced file needs a new thumb
+    sortEntries();
+}
+
+static void upOnDone(bool ok, const char *msg, const String &name, uint32_t size) {
+    gWatchdogArmed = true;
+    if (ok) {
+        libraryAddFile(name, size);
+        sdFreeB = sdFreeB > size ? sdFreeB - size : 0;
+        upLibDirty = true;
+    }
     if (!upLayer) return;
     if (upSpin) lv_obj_add_flag(upSpin, LV_OBJ_FLAG_HIDDEN);
     if (upTitle) {
@@ -1852,112 +2219,49 @@ static void uploadUiDone(bool ok, const char *msg) {
         lv_obj_set_style_text_color(upTitle, ok ? lv_color_hex(0x34D399) : T_DANGER, 0);
     }
     if (upBar) {
-        lv_bar_set_value(upBar, ok ? 100 : upLastPct, LV_ANIM_OFF);
+        lv_bar_set_value(upBar, ok ? 100 : (upLastPct < 0 ? 0 : upLastPct), LV_ANIM_OFF);
         if (!ok) lv_obj_set_style_bg_color(upBar, T_DANGER, LV_PART_INDICATOR);
     }
     if (upPct) lv_label_set_text(upPct, ok ? "100%" : "!");
-    if (upBytes) lv_label_set_text(upBytes, ok ? "Refreshing..." : (msg ? msg : "Try again"));
+    if (upBytes) lv_label_set_text(upBytes, ok ? name.c_str() : (msg ? msg : "Try again"));
     lv_refr_now(nullptr);
-    upHideAt = millis() + (ok ? 700 : 1600);
+    upHideAt = millis() + (ok ? 900 : 1800);
 }
 
 static void beginUpload(uint32_t size, uint32_t crc, String name) {
-    if (g_mode == M_PLAYER) { Serial.println("ERR busy"); return; }
-    if (!size) { Serial.println("ERR size"); return; }
-
-    name.replace("/", "_");
-    name.replace("\\", "_");
-    name.replace("\t", " ");
-    if (!name.endsWith(".avi") && !name.endsWith(".AVI")) name += ".avi";
-
-    uint64_t total = SD.totalBytes();
-    uint64_t used = SD.usedBytes();
-    uint64_t freeB = total > used ? total - used : 0;
-    if (size + 65536ULL > freeB) { Serial.println("ERR space"); return; }
-
-    String path = "/" + name;
-    if (SD.exists(path.c_str())) SD.remove(path.c_str());
-
-    upFile = SD.open(path.c_str(), FILE_WRITE);
-    if (!upFile) { Serial.println("ERR open"); return; }
-
-    gWatchdogArmed = false;
-    upName = name;
-    upTotal = size;
-    upLeft = size;
-    upLastPrint = 0;
-    upLastRx = millis();
-    upCrc = 0;
-    upWantCrc = crc;
-    uploadUiOpen(name, size);
-    Serial.printf("READY %u\n", (unsigned)size);
+    if (!sdReady) { Serial.println("ERR nocard"); return; }
+    if (g_mode == M_PLAYER) exitPlayer();      // the browser asked: stop and receive
+    uplink.start(size, crc, name, sdFreeB);
 }
 
-static void serviceUpload() {
-    uint8_t *buf = (uint8_t *)malloc(2048);
-    if (!buf) return;
+// ---------------------------------------------------------------------
+//  SD hot-plug: no card-detect pin on the module, so the slot is probed.
+//  Mounted: a raw sector read every 1.5 s (two misses = removed).
+//  Empty:   a quiet single-rate mount attempt every 1.2 s.
+//  Never while a video plays or an upload writes (they report I/O errors
+//  themselves).
+// ---------------------------------------------------------------------
+static uint32_t sdNextPoll = 0;
+static uint8_t  sdMiss = 0;
 
-    if (upLeft && millis() - upLastRx > 8000) {
-        upFile.close();
-        SD.remove(("/" + upName).c_str());
-        upLeft = 0;
-        upName = "";
-        Serial.println("ERR timeout");
-        uploadUiDone(false, "Timed out");
-        gWatchdogArmed = true;
-        free(buf);
-        return;
-    }
+static void cardWatch() {
+    if (g_mode == M_PLAYER || g_mode == M_SPLASH || uplink.active() || upLayer) return;
+    uint32_t now = millis();
+    if ((int32_t)(now - sdNextPoll) < 0) return;
 
-    for (int pass = 0; pass < 16 && upLeft; pass++) {
-        size_t avail = Serial.available();
-        if (!avail) break;
-
-        size_t want = avail < upLeft ? avail : upLeft;
-        if (want > 2048) want = 2048;
-        size_t n = Serial.read(buf, want);
-        if (!n) break;
-
-        size_t wrote = upFile.write(buf, n);
-        if (wrote != n) {
-            upFile.close();
-            SD.remove(("/" + upName).c_str());
-            upLeft = 0;
-            Serial.println("ERR write");
-            uploadUiDone(false, "Write failed");
-            gWatchdogArmed = true;
-            free(buf);
-            return;
+    if (sdReady) {
+        sdNextPoll = now + 1500;
+        if (sdCardResponds()) { sdMiss = 0; return; }
+        if (++sdMiss < 2) { sdNextPoll = now + 200; return; }
+        sdMiss = 0;
+        onCardLost();
+    } else {
+        sdNextPoll = now + 1200;
+        if (mountSD(true)) {
+            sdMiss = 0;
+            Serial.println("sd: card inserted");
+            onCardMounted();
         }
-
-        upLeft -= n;
-        upLastRx = millis();
-        upCrc = crc32Update(upCrc, buf, n);
-        uint32_t got = upTotal - upLeft;
-        if (got - upLastPrint >= 8192 || upLeft == 0) {
-            upLastPrint = got;
-            Serial.printf("P %u\n", (unsigned)got);
-        }
-    }
-    free(buf);
-    uploadUiUpdate(upLeft == 0);
-
-    if (upLeft == 0) {
-        upFile.close();
-        if (upCrc != upWantCrc) {
-            SD.remove(("/" + upName).c_str());
-            upName = "";
-            Serial.println("ERR crc");
-            uploadUiDone(false, "Bad checksum");
-            gWatchdogArmed = true;
-            return;
-        }
-        uploadUiDone(true, nullptr);
-        Serial.printf("OK put %u %s\n", (unsigned)upTotal, upName.c_str());
-        upName = "";
-        scanLibrary();
-        buildLibrary();
-        gWatchdogArmed = true;
     }
 }
 
@@ -1967,28 +2271,30 @@ static void serviceUpload() {
 static String g_serLine;
 
 static void handleCommand(const String &cmd) {
-    uint32_t cardMB = SD.cardSize() ? (uint32_t)(SD.cardSize() / (1024ULL * 1024ULL)) : 0;
+    if (uplink.handleCommand(cmd)) return;      // baud / ping
+    uint32_t cardMB = (sdReady && SD.cardSize()) ? (uint32_t)(SD.cardSize() / (1024ULL * 1024ULL)) : 0;
 
     if (cmd == "info") {
-        Serial.printf("INFO %s %u %s %u mini\n",
+        Serial.printf("INFO %s %u %s %u mini %s\n",
                       ESP.getChipModel(),
                       (unsigned)(ESP.getFlashChipSize() / (1024 * 1024)),
                       APP_VERSION,
-                      (unsigned)cardMB);
+                      (unsigned)cardMB,
+                      g_encoder ? "encoder" : "buttons");
     } else if (cmd == "ls") {
-        uint64_t total = SD.totalBytes();
-        uint64_t used = SD.usedBytes();
-        uint32_t freeMB = (uint32_t)((total > used ? total - used : 0) / (1024ULL * 1024ULL));
+        uint32_t freeMB = (uint32_t)(sdFreeB / (1024ULL * 1024ULL));
         Serial.printf("LS %d %u %u\n", fileCount, (unsigned)cardMB, (unsigned)freeMB);
         for (int i = 0; i < fileCount; i++)
             Serial.printf("F\t%d\t%u\t%s\n", i, (unsigned)files[i].size, files[i].name.c_str());
         Serial.println("END");
     } else if (cmd == "refresh") {
-        scanLibrary();
-        buildLibrary();
+        if (sdReady) { scanLibrary(); refreshSdSpace(); }
+        if (g_mode == M_LIBRARY || g_mode == M_NOCARD) buildLibrary();
         Serial.println("OK refresh");
     } else if (cmd.startsWith("rm ")) {
         int i = cmd.substring(3).toInt();
+        // never delete the file the decoder still has open
+        if (g_mode == M_PLAYER && i == currentIndex) exitPlayer();
         bool ok = deleteFileAt(i);
         if (g_mode == M_LIBRARY) buildLibrary();
         Serial.printf("OK rm %d %d\n", i, ok ? 1 : 0);
@@ -2040,6 +2346,7 @@ static void handleCommand(const String &cmd) {
         saveU8("bright", brightness);
         Serial.printf("bright=%u\n", (unsigned)brightness);
     } else if (cmd == "settings") {
+        if (g_mode == M_PLAYER) exitPlayer();
         g_setRow = -1; g_setEdit = false; buildSettings();
         Serial.println("screen: settings");
     } else if (cmd == "library") {
@@ -2058,7 +2365,8 @@ static void handleCommand(const String &cmd) {
         screenSleepNow();
     } else if (cmd.startsWith("ev ")) {
         String k = cmd.substring(3);
-        if (k == "up") g_injectedEv = EV_UP;
+        if (k == "play") g_injectedEv = EV_PLAY;
+        else if (k == "up") g_injectedEv = EV_UP;
         else if (k == "down") g_injectedEv = EV_DOWN;
         else if (k == "sel") g_injectedEv = EV_SELECT;
         else if (k == "back") g_injectedEv = EV_BACK;
@@ -2080,7 +2388,8 @@ static void handleCommand(const String &cmd) {
                       (unsigned)brightness, (unsigned)volume, (int)boostOn, (int)loopMode,
                       (int)shuffleOn, (int)resumePromptOn, (unsigned)hideSec,
                       (int)sleepOn, (unsigned)sleepMin, sortName());
-        Serial.printf("sd: %u kHz ioerr=%d heap=%u maxblk=%u encEdges=%lu\n",
+        Serial.printf("sd: %s %u kHz ioerr=%d heap=%u maxblk=%u encEdges=%lu\n",
+                      sdReady ? "mounted" : "none",
                       (unsigned)(sdMountedHz / 1000), (int)player.ioError(),
                       (unsigned)ESP.getFreeHeap(),
                       (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
@@ -2089,6 +2398,7 @@ static void handleCommand(const String &cmd) {
 }
 
 static void pollSerial() {
+    if (Serial.available()) uplink.noteRx();
     while (Serial.available()) {
         char c = (char)Serial.read();
         if (c == '\n' || c == '\r') {
@@ -2132,11 +2442,13 @@ void setup() {
     Serial.setRxBufferSize(16384);
     Serial.begin(921600);
     delay(150);
-    Serial.printf("\n=== %s %s (mini 1.8 ST7735) ===\n", APP_NAME, APP_VERSION);
+    Serial.printf("\n=== %s %s (mini 1.8 ST7735, %s) ===\n", APP_NAME, APP_VERSION, g_encoder ? "encoder" : "buttons");
 
     xTaskCreatePinnedToCore(hangWatchdog, "wdog", 2560, nullptr, 1, nullptr, 1);
 
     player.attachAudio(&audio);
+    // 4 KB card blocks; 12 KB window stays well under the 16 KB RX buffer.
+    uplink.configure(4096, 12 * 1024, upOnOpen, upOnProgress, upOnDone);
     loadSettings();
     audio.setBoost(boostOn);
     audio.setVolume(volume);
@@ -2149,8 +2461,9 @@ void setup() {
     lv_obj_t *bar = showSplash();
 
     if (!mountSD()) {
-        Serial.println("SD mount failed");
-        buildMessage("No SD card", "Insert FAT32 card with .avi files", true);
+        Serial.println("SD mount failed - waiting for a card (hot-plug)");
+        buildNoCard();
+        sdNextPoll = millis() + 1200;
         gWatchdogArmed = true;
         return;
     }
@@ -2189,23 +2502,24 @@ void loop() {
     gLoopBeat++;
     gLoopPhase = 7;
 
-    if (upLeft) serviceUpload();
+    if (uplink.active()) uplink.service();
     else pollSerial();
+    uplink.tick();
 
-    if (upHideAt && (int32_t)(millis() - upHideAt) >= 0) {
+    if (upHideAt && (int32_t)(millis() - upHideAt) >= 0 && !uplink.active()) {
         upHideAt = 0;
         uploadUiClose();
-        if (g_mode == M_LIBRARY) buildLibrary();
+        if (upLibDirty && g_mode == M_LIBRARY) buildLibrary();
+        upLibDirty = false;
     }
 
     idleCheck();
 
-    if (pendingCardRecover && g_mode != M_PLAYER && !upLeft) {
+    if (pendingCardRecover && g_mode != M_PLAYER && !uplink.active()) {
         pendingCardRecover = false;
-        if (!recoverCard()) {
-            buildMessage("No SD card", "Insert FAT32 card and press to retry", true);
-        }
+        recoverCard();              // shows the library, or the hot-plug wait screen
     }
+    cardWatch();
 
     if (g_mode == M_PLAYER) {
         playerLoop();
@@ -2218,8 +2532,14 @@ void loop() {
     Ev e = readEvent();
     if (e != EV_NONE) {
         if (g_mode == M_LIBRARY) {
-            if (e == EV_UP && g_sel > 0) { g_sel--; buildLibrary(); }
-            else if (e == EV_DOWN && g_sel < fileCount - 1) { g_sel++; buildLibrary(); }
+            if (e == EV_UP || e == EV_DOWN) {
+                // every detent that queued during the last redraw counts
+                int ns = g_sel + ((e == EV_DOWN) ? 1 : -1) + drainDetents();
+                if (ns < 0) ns = 0;
+                if (ns > fileCount - 1) ns = fileCount - 1;
+                if (ns < 0) ns = 0;
+                if (ns != g_sel) { g_sel = ns; buildLibrary(); }
+            }
             else if (e == EV_SELECT || e == EV_PLAY) {
                 if (fileCount > 0) requestPlay(g_sel);
                 else recoverCard();
@@ -2243,6 +2563,9 @@ void loop() {
                 float at = (g_dlgSel == 1) ? (float)g_resumeSec : 0.0f;
                 startVideo(idx, at);
             }
+        } else if (g_mode == M_NOCARD) {
+            if (e == EV_SELECT || e == EV_PLAY) sdNextPoll = 0;          // probe right now
+            else if (e == EV_BACK) { g_menuSel = 0; buildMenu(); }
         } else if (g_mode == M_MESSAGE) {
             if (e == EV_SELECT || e == EV_BACK) {
                 if (g_msgRetrySD) pendingCardRecover = true;

@@ -17,7 +17,8 @@ const state = {
   w: 320,
   h: 240,
   crop: true,
-  miniVariant: 'onboard',
+  bars: true,        // cut detected letterbox / pillarbox bars before framing
+  miniVariant: localStorage.getItem('mxp.miniInput') === 'buttons' ? 'buttons' : 'encoder',
   busy: false,
   cancel: false,
   phase: '',
@@ -116,6 +117,143 @@ video.preload = 'auto';
 const canvas = $('previewCanvas');
 const ctx = canvas.getContext('2d');
 
+// ---------------------------------------------------------------- framing
+// One geometry for the preview, the real-time capture path and ffmpeg, so
+// what is on screen is exactly what gets encoded.
+//   active area : the source minus detected black bars (job.bars, source px)
+//   fill / fit  : cover or contain the active area, times the clip's zoom
+//   pan         : -1..1 per axis, where the crop window sits in the slack
+const rfOf = (job) => job.rf || (job.rf = { px: 0, py: 0, zoom: 1 });
+
+function activeRect(job, vw, vh) {
+  const b = state.bars && job && job.bars;
+  if (!b || !job.w || !job.h) return { x: 0, y: 0, w: vw, h: vh };
+  const kx = vw / job.w;
+  const ky = vh / job.h;
+  return { x: b.x * kx, y: b.y * ky, w: b.w * kx, h: b.h * ky };
+}
+
+function frameGeom(job, vw, vh, W, H) {
+  const A = activeRect(job, vw, vh);
+  const rf = job ? rfOf(job) : { px: 0, py: 0, zoom: 1 };
+  const base = state.crop ? Math.max(W / A.w, H / A.h) : Math.min(W / A.w, H / A.h);
+  const s = base * rf.zoom;
+  const axis = (a0, alen, out, pan) => {
+    const r = alen * s;
+    if (r <= out + 0.01) return { s0: a0, sl: alen, d0: (out - r) / 2, dl: r, room: 0 };
+    const sl = out / s;
+    const c = a0 + alen / 2 + pan * (alen - sl) / 2;
+    return { s0: c - sl / 2, sl, d0: 0, dl: out, room: (alen - sl) / 2 };
+  };
+  const gx = axis(A.x, A.w, W, rf.px);
+  const gy = axis(A.y, A.h, H, rf.py);
+  return {
+    sx: gx.s0, sy: gy.s0, sw: gx.sl, sh: gy.sl,
+    dx: gx.d0, dy: gy.d0, dw: gx.dl, dh: gy.dl,
+    s, roomX: gx.room, roomY: gy.room,
+  };
+}
+
+function drawFramed(g, src, vw, vh, W, H, job) {
+  const f = frameGeom(job, vw, vh, W, H);
+  g.fillStyle = '#000';
+  g.fillRect(0, 0, W, H);
+  g.imageSmoothingEnabled = true;
+  g.imageSmoothingQuality = 'high';
+  g.drawImage(src, f.sx, f.sy, f.sw, f.sh, f.dx, f.dy, f.dw, f.dh);
+}
+
+// ffmpeg filter for the same geometry. The crop is written as fractions of
+// iw/ih, so it stays right for rotated phone clips and non-square pixels
+// (the browser reports display size, ffmpeg works in stored pixels).
+function vfFor(job) {
+  const W = state.w;
+  const H = state.h;
+  const tail = ',setsar=1,format=yuvj420p';
+  if (!job || !job.w || !job.h) {
+    return state.crop
+      ? `scale=${W}:${H}:force_original_aspect_ratio=increase:flags=lanczos,crop=${W}:${H}` + tail
+      : `scale=${W}:${H}:force_original_aspect_ratio=decrease:flags=lanczos,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2:color=black` + tail;
+  }
+  const f = frameGeom(job, job.w, job.h, W, H);
+  const fr = (n, d) => Math.min(1, Math.max(0, n / d)).toFixed(6);
+  const crop = `crop=w=trunc(iw*${fr(f.sw, job.w)}/2)*2:h=trunc(ih*${fr(f.sh, job.h)}/2)*2` +
+               `:x=trunc(iw*${fr(f.sx, job.w)}):y=trunc(ih*${fr(f.sy, job.h)})`;
+  const ev = (n, max) => Math.min(max, Math.max(2, Math.round(n / 2) * 2));
+  const dw = ev(f.dw, W);
+  const dh = ev(f.dh, H);
+  let vf = crop + `,scale=${dw}:${dh}:flags=lanczos`;
+  if (dw < W || dh < H) {
+    const dx = Math.max(0, Math.min(W - dw, Math.round((W - dw) / 4) * 2));
+    const dy = Math.max(0, Math.min(H - dh, Math.round((H - dh) / 4) * 2));
+    vf += `,pad=${W}:${H}:${dx}:${dy}:color=black`;
+  }
+  return vf + tail;
+}
+
+// Letterbox / pillarbox detection on a few sampled frames. A row or column
+// counts as a bar when it is dark in most usable frames, so a subtitle that
+// sits in the bar on one frame does not break detection. Returns source px.
+function barsFromSamples(samples, vw, vh) {
+  const ok = samples.filter((sm) => sm.mean > 14);          // skip fades to black
+  if (ok.length < 2) return null;
+  const need = Math.ceil(ok.length * 0.6);
+  const aw = ok[0].w;
+  const ah = ok[0].h;
+  const rowDark = new Array(ah).fill(0);
+  const colDark = new Array(aw).fill(0);
+  for (const sm of ok) {
+    for (let y = 0; y < ah; y++) if (sm.rows[y]) rowDark[y]++;
+    for (let x = 0; x < aw; x++) if (sm.cols[x]) colDark[x]++;
+  }
+  const lead = (arr) => { let n = 0; while (n < arr.length && arr[n] >= need) n++; return n; };
+  const top = lead(rowDark);
+  const bot = lead(rowDark.slice().reverse());
+  const lef = lead(colDark);
+  const rig = lead(colDark.slice().reverse());
+  // one extra analysis pixel into the picture hides soft bar edges
+  const pad = (n) => (n > 0 ? n + 1 : 0);
+  const t = pad(top), b = pad(bot), l = pad(lef), r = pad(rig);
+  if (t + b >= ah * 0.6 || l + r >= aw * 0.6) return null;
+  if ((t + b) < ah * 0.03 && (l + r) < aw * 0.03) return null;
+  const sy = vh / ah;
+  const sx = vw / aw;
+  const x = Math.round(l * sx);
+  const y = Math.round(t * sy);
+  return { x, y, w: Math.round(vw - (l + r) * sx), h: Math.round(vh - (t + b) * sy) };
+}
+
+function analyseFrame(v) {
+  const aw = Math.min(192, v.videoWidth);
+  const ah = Math.max(8, Math.round(aw * v.videoHeight / v.videoWidth));
+  const c = document.createElement('canvas');
+  c.width = aw; c.height = ah;
+  const g = c.getContext('2d', { willReadFrequently: true });
+  g.drawImage(v, 0, 0, aw, ah);
+  const d = g.getImageData(0, 0, aw, ah).data;
+  const luma = new Float32Array(aw * ah);
+  let sum = 0;
+  for (let i = 0, p = 0; i < luma.length; i++, p += 4) {
+    const l = 0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2];
+    luma[i] = l;
+    sum += l;
+  }
+  const dark = (vals) => {
+    let mx = 0, tot = 0;
+    for (const l of vals) { if (l > mx) mx = l; tot += l; }
+    return mx < 42 && tot / vals.length < 20;
+  };
+  const rows = [];
+  for (let y = 0; y < ah; y++) rows.push(dark(luma.subarray(y * aw, (y + 1) * aw)));
+  const cols = [];
+  const col = new Float32Array(ah);
+  for (let x = 0; x < aw; x++) {
+    for (let y = 0; y < ah; y++) col[y] = luma[y * aw + x];
+    cols.push(dark(col));
+  }
+  return { w: aw, h: ah, rows, cols, mean: sum / luma.length };
+}
+
 function fitCanvas() {
   const box = $('screen').getBoundingClientRect();
   if (!box.width || !box.height) return;
@@ -141,21 +279,15 @@ function drawPreview() {
     canvas.height = ch;
     fitCanvas();
   }
-  const vw = video.videoWidth;
-  const vh = video.videoHeight;
-  const scale = state.crop ? Math.max(cw / vw, ch / vh) : Math.min(cw / vw, ch / vh);
-  const dw = vw * scale;
-  const dh = vh * scale;
-  ctx.fillStyle = '#000';
-  ctx.fillRect(0, 0, cw, ch);
-  ctx.drawImage(video, (cw - dw) / 2, (ch - dh) / 2, dw, dh);
+  drawFramed(ctx, video, video.videoWidth, video.videoHeight, cw, ch, job);
   canvas.dataset.on = '1';
   $('screenEmpty').hidden = true;
 }
 
 function drawPoster() {
   const job = state.sel;
-  if (job && job.thumb && !video.videoWidth) {
+  const src = job && (job.poster || job.thumb);
+  if (job && src && !video.videoWidth) {
     const img = new Image();
     img.onload = () => {
       const cw = state.w || 320;
@@ -165,16 +297,121 @@ function drawPoster() {
         canvas.height = ch;
         fitCanvas();
       }
-      ctx.fillStyle = '#000';
-      ctx.fillRect(0, 0, cw, ch);
-      const s = state.crop ? Math.max(cw / img.width, ch / img.height) : Math.min(cw / img.width, ch / img.height);
-      ctx.drawImage(img, (cw - img.width * s) / 2, (ch - img.height * s) / 2, img.width * s, img.height * s);
+      if (job.poster) {
+        drawFramed(ctx, img, img.width, img.height, cw, ch, job);    // full frame: exact framing
+      } else {
+        ctx.fillStyle = '#000';
+        ctx.fillRect(0, 0, cw, ch);
+        const s = state.crop ? Math.max(cw / img.width, ch / img.height) : Math.min(cw / img.width, ch / img.height);
+        ctx.drawImage(img, (cw - img.width * s) / 2, (ch - img.height * s) / 2, img.width * s, img.height * s);
+      }
       canvas.dataset.on = '1';
       $('screenEmpty').hidden = true;
     };
-    img.src = job.thumb;
+    img.src = src;
   }
 }
+
+// ---------------------------------------------------------------- reframe
+// Drag the preview to move the crop, scroll to zoom (1x to 4x), double-click
+// to reset. Framing belongs to the clip, so every clip can be framed alone.
+function redrawSel() {
+  if (!state.sel) return;
+  if (video.videoWidth) drawPreview();
+  else drawPoster();
+}
+
+function isReframed(job) {
+  const rf = job && job.rf;
+  return !!rf && (Math.abs(rf.px) > 0.001 || Math.abs(rf.py) > 0.001 || rf.zoom > 1.001);
+}
+
+function updateFramingUi() {
+  const job = state.sel;
+  const reset = $('btnReframeReset');
+  if (reset) reset.hidden = !isReframed(job);
+  const bh = $('barsHint');
+  if (bh) {
+    if (!job || !job.w) bh.textContent = 'Letterbox bars in the source are found and cut off.';
+    else if (!job.bars) bh.textContent = 'No black bars found in this clip.';
+    else if (!state.bars) bh.textContent = 'Bars found in this clip are kept.';
+    else {
+      const cut = (job.w - job.bars.w) + (job.h - job.bars.h);
+      bh.textContent = 'Removing ' + cut + ' px of bars from this clip (' + job.bars.w + 'x' + job.bars.h + ' picture).';
+    }
+  }
+  let movable = false;
+  if (job && job.w && job.status !== 'working') {
+    const g = frameGeom(job, job.w, job.h, state.w, state.h);
+    movable = g.roomX > 0.5 || g.roomY > 0.5;
+  }
+  canvas.style.cursor = !job ? '' : movable ? (reframeDrag ? 'grabbing' : 'grab') : 'zoom-in';
+  canvas.title = job ? 'Drag to reframe · Scroll to zoom · Double-click to reset' : '';
+}
+
+function reframeCommit(job) {
+  invalidateJob(job);           // a converted clip no longer matches its framing
+  sync();
+}
+
+let reframeDrag = null;
+
+canvas.addEventListener('pointerdown', (e) => {
+  const job = state.sel;
+  if (!job || !job.w || job.status === 'working' || e.button !== 0) return;
+  const rf = rfOf(job);
+  reframeDrag = { x: e.clientX, y: e.clientY, px: rf.px, py: rf.py, moved: false };
+  canvas.setPointerCapture(e.pointerId);
+  updateFramingUi();
+});
+
+canvas.addEventListener('pointermove', (e) => {
+  const job = state.sel;
+  if (!reframeDrag || !job) return;
+  const rf = rfOf(job);
+  const g = frameGeom(job, job.w, job.h, state.w, state.h);
+  const k = canvas.width / Math.max(1, canvas.getBoundingClientRect().width);   // output px per CSS px
+  const dx = (e.clientX - reframeDrag.x) * k / g.s;                             // in source px
+  const dy = (e.clientY - reframeDrag.y) * k / g.s;
+  if (Math.abs(e.clientX - reframeDrag.x) + Math.abs(e.clientY - reframeDrag.y) > 2) reframeDrag.moved = true;
+  if (g.roomX > 0) rf.px = clamp(reframeDrag.px - dx / g.roomX, -1, 1);
+  if (g.roomY > 0) rf.py = clamp(reframeDrag.py - dy / g.roomY, -1, 1);
+  redrawSel();
+});
+
+const endDrag = () => {
+  if (!reframeDrag) return;
+  const moved = reframeDrag.moved;
+  reframeDrag = null;
+  if (moved && state.sel) reframeCommit(state.sel);
+  else updateFramingUi();
+};
+canvas.addEventListener('pointerup', endDrag);
+canvas.addEventListener('pointercancel', endDrag);
+
+canvas.addEventListener('wheel', (e) => {
+  const job = state.sel;
+  if (!job || !job.w || job.status === 'working') return;
+  e.preventDefault();
+  const rf = rfOf(job);
+  const z = clamp(rf.zoom * Math.exp(-e.deltaY * 0.0015), 1, 4);
+  if (Math.abs(z - rf.zoom) < 0.0005) return;
+  rf.zoom = z;
+  redrawSel();
+  clearTimeout(canvas._wheelT);
+  canvas._wheelT = setTimeout(() => reframeCommit(job), 180);
+  $('previewSpec').textContent = state.w + ' x ' + state.h + ' · ' + state.fps + ' fps · ' +
+    (state.crop ? 'Crop' : 'Fit') + (z > 1.01 ? ' · ' + Math.round(z * 100) + '%' : '');
+}, { passive: false });
+
+function resetFraming() {
+  const job = state.sel;
+  if (!job || !isReframed(job)) return;
+  job.rf = { px: 0, py: 0, zoom: 1 };
+  redrawSel();
+  reframeCommit(job);
+}
+canvas.addEventListener('dblclick', resetFraming);
 
 // ---------------------------------------------------------------- probe
 const isAvi = (name, type) => /\.avi$/i.test(name || '') || type === 'video/x-msvideo';
@@ -207,12 +444,19 @@ async function probeAvi(file) {
       await ff.run('-i', inName, '-frames:v', '1', '-vf', 'scale=160:-1', '-q:v', '5', '-y', outName);
     } catch (e) {}
     let thumb = null;
+    let aviPoster = null;
     try {
       const img = ff.FS('readFile', outName);
       const url = URL.createObjectURL(new Blob([img.buffer], { type: 'image/jpeg' }));
       thumb = await new Promise((res) => {
         const im = new Image();
         im.onload = () => {
+          try {
+            const pc = document.createElement('canvas');
+            pc.width = im.width; pc.height = im.height;
+            pc.getContext('2d').drawImage(im, 0, 0);
+            aviPoster = pc.toDataURL('image/jpeg', 0.85);
+          } catch (e) {}
           const c = document.createElement('canvas');
           c.width = 112; c.height = 78;
           const g = c.getContext('2d');
@@ -232,7 +476,7 @@ async function probeAvi(file) {
     const dm = /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(text);
     const duration = dm ? (+dm[1]) * 3600 + (+dm[2]) * 60 + parseFloat(dm[3]) : 0;
     const vm = /Video:.*?(\d{2,4})x(\d{2,4})/.exec(text);
-    return { duration, w: vm ? +vm[1] : 0, h: vm ? +vm[2] : 0, thumb };
+    return { duration, w: vm ? +vm[1] : 0, h: vm ? +vm[2] : 0, thumb, poster: aviPoster };
   } catch (e) {
     try { if (state.ffmpeg) state.ffmpeg.setLogger(progressLogger); } catch (e2) {}
     return { duration: 0, w: 0, h: 0, thumb: null };
@@ -254,30 +498,57 @@ function probe(file) {
       resolve(d);
     };
 
+    const seekTo = async (t) => {
+      v.currentTime = t;
+      await Promise.race([
+        new Promise((r) => { v.onseeked = r; }),
+        new Promise((r) => setTimeout(r, 800)),
+      ]);
+    };
+
     v.onloadedmetadata = async () => {
       const duration = v.duration || 0;
       const w = v.videoWidth || 0;
       const h = v.videoHeight || 0;
       let thumb = null;
+      let poster = null;
+      let bars = null;
       try {
-        v.currentTime = Math.min(1, duration / 2);
-        await Promise.race([
-          new Promise((r) => { v.onseeked = r; }),
-          new Promise((r) => setTimeout(r, 900)),
-        ]);
+        // 1) bars: five frames spread over the clip (not the first second,
+        //    which is often a title card or black)
+        if (duration > 0 && w && h) {
+          const samples = [];
+          for (const f of [0.12, 0.3, 0.5, 0.7, 0.88]) {
+            if (done) break;
+            await seekTo(Math.min(duration - 0.05, Math.max(0, duration * f)));
+            samples.push(analyseFrame(v));
+          }
+          bars = barsFromSamples(samples, w, h);
+        }
+
+        // 2) poster (full frame, for exact preview framing) + list thumbnail
+        await seekTo(Math.min(1, duration / 2));
+        const pw = Math.min(480, v.videoWidth);
+        const ph = Math.round(pw * v.videoHeight / v.videoWidth);
+        const pc = document.createElement('canvas');
+        pc.width = pw; pc.height = ph;
+        pc.getContext('2d').drawImage(v, 0, 0, pw, ph);
+        poster = pc.toDataURL('image/jpeg', 0.82);
+
         const c = document.createElement('canvas');
         c.width = 112; c.height = 78;
-        const s = Math.max(112 / v.videoWidth, 78 / v.videoHeight);
-        c.getContext('2d').drawImage(v, (112 - v.videoWidth * s) / 2, (78 - v.videoHeight * s) / 2,
-          v.videoWidth * s, v.videoHeight * s);
+        const A = bars || { x: 0, y: 0, w: v.videoWidth, h: v.videoHeight };
+        const s = Math.max(112 / A.w, 78 / A.h);
+        c.getContext('2d').drawImage(v, A.x, A.y, A.w, A.h,
+          (112 - A.w * s) / 2, (78 - A.h * s) / 2, A.w * s, A.h * s);
         thumb = c.toDataURL('image/jpeg', 0.74);
       } catch (e) {}
-      finish({ duration, w, h, thumb });
+      finish({ duration, w, h, thumb, poster, bars });
     };
     v.onerror = () => finish({ duration: 0, w: 0, h: 0, thumb: null });
     url = URL.createObjectURL(file);
     v.src = url;
-    setTimeout(() => finish({ duration: 0, w: 0, h: 0, thumb: null }), 4000);
+    setTimeout(() => finish({ duration: v.duration || 0, w: v.videoWidth || 0, h: v.videoHeight || 0, thumb: null }), 9000);
   });
 }
 
@@ -324,6 +595,9 @@ async function addFiles(list) {
     job.w = meta.w;
     job.h = meta.h;
     job.thumb = meta.thumb;
+    job.poster = meta.poster || null;
+    job.bars = meta.bars || null;
+    if (job.bars) devLog(job.name + ': black bars found, picture area ' + job.bars.w + 'x' + job.bars.h, '');
     if (!job.outT) job.outT = meta.duration;
     job.out = estimate(job);
     renderRow(job);
@@ -542,9 +816,10 @@ function sync() {
   if (document.activeElement !== $('zipName') && !$('zipName').value) $('zipName').value = 'mxplayer';
 
   $('btnSend').hidden = !done.length;
-  $('btnSend').disabled = !link.open || !state.fwOk || state.uploading || !done.length;
+  $('btnSend').disabled = !link.open || !state.fwOk || state.uploading || !done.length || state.noCard;
   $('btnSend').title = !link.open ? 'Connect the device first'
     : !state.fwOk ? 'Flash firmware 1.2.1 first (it verifies uploads)'
+    : state.noCard ? 'Insert an SD card in the board first'
     : 'Upload the finished clips to the card';
 
   const doneBytes = done.reduce((a, j) => a + j.blob.size, 0);
@@ -584,12 +859,15 @@ function sync() {
 
   const rangeEnd = job ? (job.outT || job.duration) : 0;
   $('previewTitle').textContent = job ? job.outName : 'Preview';
-  $('previewSpec').textContent = state.w + ' x ' + state.h + ' · ' + state.fps + ' fps · ' + (state.crop ? 'Crop' : 'Fit');
+  const zoom = job && job.rf ? job.rf.zoom : 1;
+  $('previewSpec').textContent = state.w + ' x ' + state.h + ' · ' + state.fps + ' fps · ' + (state.crop ? 'Crop' : 'Fit') +
+    (zoom > 1.01 ? ' · ' + Math.round(zoom * 100) + '%' : '');
   if ($('cropHint')) {
     $('cropHint').textContent = state.crop
-      ? 'Fills the entire screen with no black bars.'
-      : 'Keeps the full frame with black bars if needed.';
+      ? 'Fills the screen. Drag the preview to reframe, scroll to zoom.'
+      : 'Shows the whole frame. Scroll the preview to zoom in.';
   }
+  updateFramingUi();
 
   if (job && job.duration) {
     if (document.activeElement !== $('trimIn')) $('trimIn').value = fmtTime(job.inT);
@@ -611,7 +889,7 @@ function sync() {
   $('statSrc').textContent = fmtBytes(totalSrc);
   $('statSize').textContent = fmtBytes(total);
 
-  if (!state.busy) $('statusRight').textContent = count ? fmtBytes(total) + ' output' : 'MX Player 1.2.1';
+  if (!state.busy) $('statusRight').textContent = count ? fmtBytes(total) + ' output' : 'MX Player 1.3.0';
 }
 
 // ---------------------------------------------------------------- trim
@@ -797,11 +1075,7 @@ function argsFor(job, inName, outNameFs, alreadyTrimmed = false) {
   const a = src.slice();
   if (state.audio) a.push('-map', '0:a:0?');
 
-  a.push('-vf', state.crop
-    ? `scale=${state.w}:${state.h}:force_original_aspect_ratio=increase:flags=lanczos,` +
-      `crop=${state.w}:${state.h},format=yuvj420p`
-    : `scale=${state.w}:${state.h}:force_original_aspect_ratio=decrease:flags=lanczos,` +
-      `pad=${state.w}:${state.h}:(ow-iw)/2:(oh-ih)/2:color=black,format=yuvj420p`);
+  a.push('-vf', vfFor(job));
   a.push('-c:v', 'mjpeg', '-q:v', String(state.q), '-r', String(state.fps), '-pix_fmt', 'yuvj420p');
 
   if (state.audio) {
@@ -826,11 +1100,7 @@ function ffmpegCmd(job) {
     '-map 0:v:0',
     state.audio ? '-map 0:a:0?' : '',
   ];
-  parts.push(state.crop
-    ? '-vf "scale=' + state.w + ':' + state.h + ':force_original_aspect_ratio=increase:flags=lanczos,' +
-      'crop=' + state.w + ':' + state.h + ',format=yuvj420p"'
-    : '-vf "scale=' + state.w + ':' + state.h + ':force_original_aspect_ratio=decrease:flags=lanczos,' +
-      'pad=' + state.w + ':' + state.h + ':(ow-iw)/2:(oh-ih)/2:color=black,format=yuvj420p"');
+  parts.push('-vf "' + vfFor(job) + '"');
   parts.push('-c:v mjpeg -q:v ' + state.q + ' -r ' + state.fps + ' -pix_fmt yuvj420p');
   if (state.audio) {
     parts.push('-c:a pcm_s16le -ar 22050 -ac 1');
@@ -938,11 +1208,7 @@ async function captureClip(job) {
 
     const draw = () => {
       if (!v.videoWidth || !v.videoHeight) return;
-      const s = state.crop ? Math.max(cw / v.videoWidth, ch / v.videoHeight) : Math.min(cw / v.videoWidth, ch / v.videoHeight);
-      const dw = v.videoWidth * s, dh = v.videoHeight * s;
-      ctx2.fillStyle = '#000';
-      ctx2.fillRect(0, 0, cw, ch);
-      ctx2.drawImage(v, (cw - dw) / 2, (ch - dh) / 2, dw, dh);
+      drawFramed(ctx2, v, v.videoWidth, v.videoHeight, cw, ch, job);
     };
     const isBlank = () => {
       try {
@@ -1301,8 +1567,13 @@ $('btnZip').addEventListener('click', () => downloadZip(false));
 // ---------------------------------------------------------------- device
 const BOARDS = {
   s3:   { label: '2.8" ESP32-S3', boot: 0x0,    dir: 'flash/' },
-  mini: { label: '1.8" ESP32',    boot: 0x1000, dir: 'flash/mini/' },
+  mini: { label: '1.8" ESP32 (encoder)', boot: 0x1000, dir: 'flash/mini/' },
+  'mini-buttons': { label: '1.8" ESP32 (buttons)', boot: 0x1000, dir: 'flash/mini-buttons/' },
 };
+
+// The 1.8" board has two builds; which one follows the controls chosen
+// under Wiring (or reported by the board's running firmware).
+const miniKey = () => (state.miniVariant === 'buttons' ? 'mini-buttons' : 'mini');
 
 function boardKeyForChip(chip) {
   return /ESP32-S3/i.test(chip || '') ? 's3' : 'mini';
@@ -1375,25 +1646,10 @@ function syncGainSlider() {
   el.style.setProperty('--control-value', el.value);
 }
 
-function updatePinSummary(key = null) {
-  const activeKey = key || state.diagramTab || (state.w <= 160 ? 'mini' : 's3');
-  const mini = activeKey === 'mini';
-  const box = $('pinSummary');
-  if (!box) return;
-  box.innerHTML = mini
-    ? '<div><span>TFT</span><b>CS 22 · DC 2 · RST 4 · BL 32</b></div>' +
-      '<div><span>SPI / SD</span><b>SCK 18 · MOSI 23 · MISO 19 · CS 5</b></div>' +
-      '<div><span>I2S Amp</span><b>BCLK 14 · LRC 21 · DIN 33</b></div>' +
-      '<div><span>EC11 Enc</span><b>CLK 25 · DT 26 · SW 27</b></div>'
-    : '<div><span>TFT</span><b>CS 15 · DC 4 · RST 5 · BL 6</b></div>' +
-      '<div><span>SPI</span><b>SCK 18 · MOSI 17 · MISO 16</b></div>' +
-      '<div><span>SD / Touch</span><b>SD CS 9 · T_CS 7 · IRQ 8</b></div>' +
-      '<div><span>I2S Amp</span><b>BCLK 39 · LRC 38 · DIN 40</b></div>';
-}
-
 function setMiniVariant(variant) {
-  state.miniVariant = variant === 'external' ? 'external' : 'onboard';
-  const isExt = state.miniVariant === 'external';
+  state.miniVariant = variant === 'buttons' ? 'buttons' : 'encoder';
+  try { localStorage.setItem('mxp.miniInput', state.miniVariant); } catch (e) {}
+  const btns = state.miniVariant === 'buttons';
   document.querySelectorAll('#miniWiringVariants button').forEach((b) => {
     const on = b.dataset.variant === state.miniVariant;
     b.classList.toggle('is-on', on);
@@ -1401,17 +1657,12 @@ function setMiniVariant(variant) {
   });
   const img = $('miniWiringImg');
   if (img) {
-    img.src = isExt ? 'assets/mx-player-mini-wiring-ext.webp' : 'assets/mx-player-mini-wiring.webp';
-    img.alt = isExt
-      ? 'Wiring diagram: ESP32-WROOM-32 wired to a 1.8-inch ST7735 TFT, external microSD module, MAX98357A amplifier and EC11 rotary encoder'
-      : 'Wiring diagram: ESP32-WROOM-32 wired to a 1.8-inch ST7735 TFT with onboard microSD, MAX98357A amplifier and EC11 rotary encoder';
+    img.src = btns ? 'assets/mx-player-mini-wiring-buttons.webp' : 'assets/mx-player-mini-wiring-encoder.webp';
+    img.alt = btns
+      ? 'Wiring diagram: ESP32-WROOM-32 with a 1.8-inch ST7735 TFT, microSD module, MAX98357A amplifier and three push buttons'
+      : 'Wiring diagram: ESP32-WROOM-32 with a 1.8-inch ST7735 TFT, microSD module, MAX98357A amplifier and EC11 rotary encoder';
   }
-  const hint = $('miniDiagramHint');
-  if (hint) {
-    hint.textContent = isExt
-      ? 'Uses the external blue microSD module (3.3 V). Leave TFT J4 pads open.'
-      : "Uses the display's onboard J4 microSD pads.";
-  }
+  updateFirmwareRows();
 }
 
 function setDiagramTab(key) {
@@ -1425,13 +1676,12 @@ function setDiagramTab(key) {
   if ($('btnWiringS3')) $('btnWiringS3').hidden = isMini;
   if ($('btnWiringMini')) $('btnWiringMini').hidden = !isMini;
   if ($('miniVariantRow')) $('miniVariantRow').hidden = !isMini;
-  if ($('miniDiagramHint')) $('miniDiagramHint').hidden = !isMini;
   if (isMini) setMiniVariant(state.miniVariant);
-  updatePinSummary(state.diagramTab);
 }
 
 function updateFirmwareRows() {
-  const active = state.connectedBoard || (state.w <= 160 ? 'mini' : 's3');
+  const board = state.connectedBoard || (state.w <= 160 ? 'mini' : 's3');
+  const active = board === 'mini' ? miniKey() : 's3';
   document.querySelectorAll('#fwTargets .fw-row').forEach((row) => {
     row.classList.toggle('active', row.dataset.board === active);
   });
@@ -1453,12 +1703,6 @@ function applyDetectedBoard(key, sourceLabel) {
   }
   setDiagramTab(key);
   updateFirmwareRows();
-  if ($('autoHint')) {
-    $('autoHint').textContent = (sourceLabel ? sourceLabel + ' detected. ' : '') +
-      (key === 'mini'
-        ? 'Selected 1.8" ST7735 firmware, 160x128 output and Mini wiring.'
-        : 'Selected 2.8" ILI9341 firmware, 320x240 output and S3 wiring.');
-  }
 }
 
 function updateMatchBoardHint() {
@@ -1526,11 +1770,10 @@ $('btnWiringS3')?.addEventListener('click', () => {
   openWiringLightbox('assets/mx-player-wiring.webp', 'Wiring Diagram — 2.8" ESP32-S3');
 });
 $('btnWiringMini')?.addEventListener('click', () => {
-  const isExt = state.miniVariant === 'external';
-  const src = isExt ? 'assets/mx-player-mini-wiring-ext.webp' : 'assets/mx-player-mini-wiring.webp';
-  openWiringLightbox(src, isExt
-    ? 'Wiring Diagram — 1.8" ESP32 Mini (External microSD)'
-    : 'Wiring Diagram — 1.8" ESP32 Mini (Onboard microSD)');
+  const btns = state.miniVariant === 'buttons';
+  openWiringLightbox(
+    btns ? 'assets/mx-player-mini-wiring-buttons.webp' : 'assets/mx-player-mini-wiring-encoder.webp',
+    btns ? 'Wiring Diagram — 1.8" ESP32 Mini (Buttons)' : 'Wiring Diagram — 1.8" ESP32 Mini (Encoder)');
 });
 $('btnWiringClose').addEventListener('click', () => wiringDialog.close());
 
@@ -1539,6 +1782,14 @@ document.querySelectorAll('#wiringTabs button').forEach((btn) => {
 });
 document.querySelectorAll('#miniWiringVariants button').forEach((btn) => {
   btn.addEventListener('click', () => setMiniVariant(btn.dataset.variant));
+});
+// Clicking a 1.8" firmware row picks that build (and its diagram).
+document.querySelectorAll('#fwTargets .fw-row[data-board^="mini"]').forEach((row) => {
+  row.addEventListener('click', () => {
+    setMiniVariant(row.dataset.board === 'mini-buttons' ? 'buttons' : 'encoder');
+    if (state.w > 160 && !state.connectedBoard) setTargetSize(160, 128);
+    setDiagramTab('mini');
+  });
 });
 
 const confirmDialog = $('confirmDialog');
@@ -1627,14 +1878,17 @@ function fmtBuilt(s) {
 
 async function initFirmware() {
   try {
-    const [bins, miniBins, metaRes, miniMetaRes] = await Promise.all([
+    const [bins, miniBins, metaRes, miniMetaRes, btnMetaRes] = await Promise.all([
       loadFirmware('s3'),
       loadFirmware('mini').catch(() => null),
       fetch('flash/manifest.json', { cache: 'no-store' }).catch(() => null),
       fetch('flash/mini/manifest.json', { cache: 'no-store' }).catch(() => null),
+      fetch('flash/mini-buttons/manifest.json', { cache: 'no-store' }).catch(() => null),
     ]);
     fwMeta = metaRes && metaRes.ok ? await metaRes.json() : null;
     const miniMeta = miniMetaRes && miniMetaRes.ok ? await miniMetaRes.json() : null;
+    const btnMeta = btnMetaRes && btnMetaRes.ok ? await btnMetaRes.json() : null;
+    if ($('fwVerMiniBtn')) $('fwVerMiniBtn').textContent = btnMeta && btnMeta.version ? 'v' + btnMeta.version : 'missing';
     const total = bins.reduce((a, b) => a + b.size, 0);
     if ($('fwNote')) $('fwNote').textContent = fwMeta && fwMeta.version ? fwMeta.version : 'Ready';
     if ($('fwVerS3')) $('fwVerS3').textContent = fwMeta && fwMeta.version ? 'v' + fwMeta.version : 'ready';
@@ -1727,7 +1981,7 @@ const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
 // Flashing is the only operation that closes it (esptool needs the port).
 const link = {
   port: null, reader: null, writer: null, open: false, baud: 0,
-  buf: '', listeners: new Set(),
+  buf: '', listeners: new Set(), gen: 0,
 
   async pickPort() {
     try {
@@ -1767,11 +2021,15 @@ const link = {
   },
 
   readLoop() {
+    // Each loop owns one reader and one generation: after a reopen (baud
+    // change) the old loop must never read from the new reader.
+    const reader = this.reader;
+    const gen = ++this.gen;
     (async () => {
       const dec = new TextDecoder();
       try {
-        while (this.open && this.reader) {
-          const { value, done } = await this.reader.read();
+        while (this.open && this.gen === gen) {
+          const { value, done } = await reader.read();
           if (done) break;
           this.buf += dec.decode(value, { stream: true });
           let i;
@@ -1816,8 +2074,30 @@ const link = {
     return lines;
   },
 
+  // Same port, new baud rate. Listeners survive, so an upload in progress
+  // keeps its handlers.
+  async reopen(baud) {
+    const port = this.port;
+    if (!port) throw new Error('device is not connected');
+    this.open = false;
+    this.gen++;
+    try { await this.reader?.cancel(); } catch (e) {}
+    try { this.reader?.releaseLock(); } catch (e) {}
+    try { this.writer?.releaseLock(); } catch (e) {}
+    try { await port.close(); } catch (e) {}
+    await port.open({ baudRate: baud, bufferSize: 65536 });
+    this.port = port;
+    this.writer = port.writable.getWriter();
+    this.reader = port.readable.getReader();
+    this.open = true;
+    this.baud = baud;
+    this.buf = '';
+    this.readLoop();
+  },
+
   async close() {
     this.open = false;
+    this.gen++;
     this.listeners.clear();
     try { await this.reader?.cancel(); } catch (e) {}
     try { this.reader?.releaseLock(); } catch (e) {}
@@ -1848,6 +2128,8 @@ function parseLs(lines) {
 function applyCard(info, files) {
   state.devFiles = files || [];
   const on = link.open;
+  // capMB 0 = the board answered but has no card mounted (hot-plug wait)
+  state.noCard = !!(on && info && !info.capMB);
   if (info && $('cardFreeText')) {
     const cap = info.capMB || 0;
     const free = info.freeMB || 0;
@@ -1863,9 +2145,26 @@ function applyCard(info, files) {
   }
   $('devList').hidden = !on;
   if ($('btnRefresh')) $('btnRefresh').disabled = !on;
-  $('cardState').textContent = on ? 'Online' : 'Offline';
-  $('cardState').style.color = on ? 'var(--good)' : '';
+  $('cardState').textContent = !on ? 'Offline' : state.noCard ? 'No SD card' : 'Online';
+  $('cardState').style.color = !on ? '' : state.noCard ? 'var(--bad)' : 'var(--good)';
   renderDevList(files || []);
+  sync();
+}
+
+// The board announces hot-plug events ("CARD 0" / "CARD 1 <n>") without
+// being asked; keep the card panel in step without a manual refresh.
+let cardEvtTimer = 0;
+function onCardEvent(line) {
+  if (!line.startsWith('CARD ')) return;
+  if (line.startsWith('CARD 0')) {
+    devLog('SD card removed from the board', 'err');
+    applyCard({ count: 0, capMB: 0, freeMB: 0 }, []);
+    setStatus('SD card removed — insert a card; the board loads it automatically', 'err');
+    return;
+  }
+  devLog('SD card inserted', 'ok');
+  clearTimeout(cardEvtTimer);
+  cardEvtTimer = setTimeout(() => { if (!state.uploading) refreshCard(); }, 300);
 }
 
 function renderDevList(files) {
@@ -1897,6 +2196,7 @@ async function connectDevice(silent = false) {
   $('cardState').style.color = '';
   try {
     const lines = await link.connect();
+    link.onLine(onCardEvent);
     const { info, files } = parseLs(lines || []);
     applyCard(info, files);
 
@@ -1908,7 +2208,8 @@ async function connectDevice(silent = false) {
       $('devChip').textContent = p[1] || '—';
       $('devSize').textContent = p[2] ? p[2] + ' MB' : '—';
       const detectedKey = (p[5] === 'mini' || !/ESP32-S3/i.test(p[1] || '')) ? 'mini' : 's3';
-      if ($('devProfile')) $('devProfile').textContent = BOARDS[detectedKey].label;
+      if (p[6] === 'buttons' || p[6] === 'encoder') setMiniVariant(p[6]);
+      if ($('devProfile')) $('devProfile').textContent = BOARDS[detectedKey === 'mini' ? miniKey() : 's3'].label;
       $('devGrid').hidden = false;
       if ($('fwNote')) $('fwNote').textContent = p[3] || '';
       state.fwOk = verAtLeast(p[3] || '0', '1.2.1');
@@ -2024,6 +2325,79 @@ function upProgress(p) {
   $('upPct').textContent = pct + '%';
 }
 
+// ---------------------------------------------------------------------
+//  Fast link: 921600 baud caps uploads near 90 KB/s. Firmware 1.3+ can
+//  switch the UART to 2 Mbaud for the transfer; most USB bridges (CH34x,
+//  CH9102, CP2102N) handle it. Anything that fails falls back to 921600
+//  by itself (the board reverts after 3 s without a "ping"), and a
+//  bridge that failed once is remembered so it is never retried.
+// ---------------------------------------------------------------------
+const BASE_BAUD = 921600;
+const FAST_BAUD = 2000000;
+
+function fastKey() {
+  try {
+    const i = link.port.getInfo() || {};
+    return 'mxp.fastlink.' + (i.usbVendorId || 0).toString(16) + ':' + (i.usbProductId || 0).toString(16);
+  } catch (e) { return 'mxp.fastlink.unknown'; }
+}
+
+async function startFastLink() {
+  if (!link.open || link.baud !== BASE_BAUD || link.noFast) return false;
+  let info = {};
+  try { info = link.port.getInfo() || {}; } catch (e) {}
+  if (info.usbVendorId === 0x303a) return false;              // native USB: baud is irrelevant
+  if (localStorage.getItem(fastKey()) === 'no') return false;
+
+  const ack = await link.collect('baud ' + FAST_BAUD, /^(OK baud|ERR)/, 1200);
+  if (!ack.some((l) => l.startsWith('OK baud'))) {
+    link.noFast = true;                                         // older firmware
+    return false;
+  }
+  try {
+    await sleepMs(40);
+    await link.reopen(FAST_BAUD);
+    const pong = await link.collect('\nping', /^PONG/, 1200);
+    if (pong.some((l) => l.startsWith('PONG'))) {
+      devLog('fast link: ' + (FAST_BAUD / 1e6) + ' Mbaud', 'ok');
+      return true;
+    }
+  } catch (e) {}
+
+  // The bridge could not do it: remember, go back, wait for the board's revert.
+  localStorage.setItem(fastKey(), 'no');
+  devLog('fast link not supported by this USB bridge; using 921600', '');
+  try { await link.reopen(BASE_BAUD); } catch (e) {}
+  await sleepMs(3300);
+  await link.collect('\nping', /^PONG/, 1200);
+  return false;
+}
+
+async function endFastLink() {
+  if (!link.open || link.baud === BASE_BAUD) return;
+  try {
+    await link.collect('baud ' + BASE_BAUD, /^OK baud/, 1000);
+    await sleepMs(40);
+    await link.reopen(BASE_BAUD);
+    await link.collect('\nping', /^PONG/, 1000);
+  } catch (e) {
+    devLog('could not restore 921600: ' + ((e && e.message) || e), 'err');
+  }
+}
+
+function upErrText(e) {
+  const code = String(e).replace(/^ERR /, '').trim();
+  return ({
+    nocard: 'no SD card in the board',
+    space: 'not enough free space on the card',
+    open: 'the card refused to create the file (write-protected or full?)',
+    write: 'writing to the card failed',
+    crc: 'checksum mismatch — the transfer was corrupted, try again',
+    timeout: 'the transfer stalled',
+    memory: 'the board is out of memory',
+  })[code] || code;
+}
+
 async function uploadOne(job) {
   const name = aviName(job.outName);
   const buf = new Uint8Array(await job.blob.arrayBuffer());
@@ -2031,49 +2405,58 @@ async function uploadOne(job) {
   const crc = crc32(buf);
 
   let ready = false;
+  let win = 16384;            // firmware before 1.3 does not announce one
   let error = '';
   let finished = false;
   let acked = 0;
   let lastAckAt = Date.now();
+  let wake = null;               // resolves the sender as soon as an ack lands
+  const poke = () => { if (wake) { const w = wake; wake = null; w(); } };
 
   const off = link.onLine((l) => {
-    if (l.startsWith('READY')) ready = true;
-    else if (l.startsWith('P ')) {
+    if (l.startsWith('READY')) {
+      const p = l.split(' ');
+      if (Number(p[2]) >= 4096) win = Number(p[2]);
+      ready = true;
+    } else if (l.startsWith('P ')) {
       acked = Math.max(acked, Number(l.slice(2)) || 0);
       lastAckAt = Date.now();
       upProgress(Math.min(1, acked / size));
     } else if (l.startsWith('OK put')) finished = true;
     else if (l.startsWith('ERR')) { error = l; finished = true; }
+    poke();
   });
 
+  const t0 = Date.now();
   try {
     await link.writeText('put ' + size + ' ' + crc + ' ' + name + '\n');
-    const t0 = Date.now();
-    while (!ready && !error && Date.now() - t0 < 3000) await sleepMs(30);
-    if (!ready) throw new Error(error || 'device refused the upload');
+    // 8 s: the board may first stop a playing clip or finish a card write
+    while (!ready && !error && Date.now() - t0 < 8000) await sleepMs(20);
+    if (!ready) throw new Error(error ? upErrText(error) : 'device refused the upload');
 
-    // Keep at most 16 KB in flight. The board acknowledges every 8 KB it has
-    // written, so a slow SD write can never overflow the serial buffer.
+    // Never more than `win` bytes un-acknowledged: the board acks each
+    // block once it is on the card, so its UART buffer cannot overflow.
+    const CHUNK = Math.min(4096, Math.floor(win / 3));
     let sent = 0;
-    const WINDOW = 16384;
-    for (let i = 0; i < size; i += 4096) {
-      while (!error && sent - acked > WINDOW) {
+    while (sent < size) {
+      const len = Math.min(CHUNK, size - sent);
+      while (!error && sent + len - acked > win) {
         if (Date.now() - lastAckAt > 10000) throw new Error('the board stopped acknowledging');
-        await sleepMs(5);
+        await new Promise((r) => { wake = r; setTimeout(r, 40); });
       }
-      if (error) throw new Error(error.replace(/^ERR /, ''));
-
-      const end = Math.min(size, i + 4096);
-      const chunk = buf.subarray(i, end);
-      await link.writer.write(chunk);
-      sent += chunk.length;
+      if (error) throw new Error(upErrText(error));
+      await link.writer.write(buf.subarray(sent, sent + len));
+      sent += len;
     }
 
     const t1 = Date.now();
-    while (!finished && Date.now() - t1 < 90000) await sleepMs(50);
-    if (error) throw new Error(error.replace(/^ERR /, ''));
+    while (!finished && Date.now() - t1 < 90000) await sleepMs(30);
+    if (error) throw new Error(upErrText(error));
     if (!finished) throw new Error('no acknowledgement from the device');
     upProgress(1);
+    const secs = Math.max(0.001, (Date.now() - t0) / 1000);
+    devLog('uploaded ' + name + ' · ' + fmtBytes(size) + ' in ' + secs.toFixed(1) + ' s (' +
+           Math.round(size / 1024 / secs) + ' KB/s)', 'ok');
   } finally {
     off();
   }
@@ -2093,16 +2476,19 @@ async function uploadToCard() {
   try {
     await link.writeText('quit\n');
     await sleepMs(150);
+    await startFastLink();
     for (let i = 0; i < done.length; i++) {
       setStatus('Uploading ' + (i + 1) + ' of ' + done.length + ' · ' + done[i].outName, 'busy');
       await uploadOne(done[i]);
     }
+    await endFastLink();
     await refreshCard();
     setStatus('Uploaded ' + done.length + ' clip(s) to the card');
   } catch (err) {
     setStatus('Upload failed: ' + ((err && err.message) || err), 'err');
     devLog('upload failed: ' + ((err && err.message) || err), 'err');
   } finally {
+    await endFastLink();
     state.uploading = false;
     $('upBar').hidden = true;
     sync();
@@ -2136,7 +2522,7 @@ async function flashBoard() {
   try {
     board = await openBoard();
     const chip = ($('devChip').textContent || '').trim();
-    const key = boardKeyForChip(chip);
+    const key = boardKeyForChip(chip) === 'mini' ? miniKey() : 's3';
     const files = await loadFirmware(key);
     devLog('board: ' + chip + ' → flashing ' + BOARDS[key].label + ' firmware', 'ok');
     devLog('firmware: ' + files.map((f) => f.fileName + ' ' + fmtBytes(f.size)).join(', '), 'dim');
@@ -2264,6 +2650,7 @@ document.querySelectorAll('.seg').forEach((seg) => {
       if (sw && sh) { setTargetSize(sw, sh); return; }
     } else if (f === 'audio') state.audio = v === 1;
     else if (f === 'crop') state.crop = v === 1;
+    else if (f === 'bars') state.bars = v === 1;
     else state[f] = v;
     const hadDone = state.jobs.some((j) => j.status === 'done');
     invalidateAll();
@@ -2274,7 +2661,7 @@ document.querySelectorAll('.seg').forEach((seg) => {
       }
     });
     sync();
-    if (f === 'crop' && state.sel) {
+    if ((f === 'crop' || f === 'bars') && state.sel) {
       if (video.videoWidth) drawPreview();
       else drawPoster();
     }
@@ -2332,6 +2719,7 @@ function save() {
       w: state.w,
       h: state.h,
       crop: state.crop,
+      bars: state.bars,
       zipName: $('zipName').value,
     }));
   } catch (e) {}
@@ -2346,6 +2734,7 @@ function load() {
     if (typeof s.audio === 'boolean') state.audio = s.audio;
     if (typeof s.gain === 'number') state.gain = s.gain;
     if (typeof s.crop === 'boolean') state.crop = s.crop;
+    if (typeof s.bars === 'boolean') state.bars = s.bars;
     if (s.w && s.h) { state.w = s.w; state.h = s.h; }
     if (s.zipName) $('zipName').value = s.zipName;
 
@@ -2353,6 +2742,7 @@ function load() {
     document.querySelectorAll('.seg[data-field="q"] button').forEach((b) => b.classList.toggle('is-on', Number(b.dataset.value) === state.q));
     document.querySelectorAll('.seg[data-field="audio"] button').forEach((b) => b.classList.toggle('is-on', (Number(b.dataset.value) === 1) === state.audio));
     document.querySelectorAll('.seg[data-field="crop"] button').forEach((b) => b.classList.toggle('is-on', (Number(b.dataset.value) === 1) === state.crop));
+    document.querySelectorAll('.seg[data-field="bars"] button').forEach((b) => b.classList.toggle('is-on', (Number(b.dataset.value) === 1) === state.bars));
     document.querySelectorAll('.seg[data-field="size"] button').forEach((b) => b.classList.toggle('is-on', b.dataset.value === state.w + 'x' + state.h));
     $('gain').value = state.gain;
   } catch (e) {}
@@ -2403,3 +2793,5 @@ window.__rd = {
   openBoard, flashBoard, parseTime, commitTrim, ffmpegCmd, video,
   link, connectDevice, refreshCard, uploadToCard, downloadJob,
 };
+
+if ($('btnReframeReset')) $('btnReframeReset').addEventListener('click', resetFraming);

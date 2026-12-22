@@ -78,7 +78,12 @@ bool AudioOut::begin(uint32_t sampleRate, uint8_t channels) {
     if (!_scratch) {
         _scratchCap = 512;                                  // stereo frames
         _scratch = (int16_t *)malloc(_scratchCap * 2 * sizeof(int16_t));
-        if (!_scratch) return false;
+        if (!_scratch) {
+            vRingbufferDelete(_ring);
+            _ring = nullptr;
+            i2s_driver_uninstall(I2S_PORT);
+            return false;
+        }
     }
 
     _running = true;
@@ -87,6 +92,9 @@ bool AudioOut::begin(uint32_t sampleRate, uint8_t channels) {
         ESP_LOGE(TAG, "task create failed");
         _running = false;
         _taskDone = true;
+        vRingbufferDelete(_ring);
+        _ring = nullptr;
+        i2s_driver_uninstall(I2S_PORT);
         return false;
     }
     ESP_LOGI(TAG, "started %u Hz, src %u ch, 16-bit stereo on I2S0", _rate, _channels);
@@ -94,10 +102,13 @@ bool AudioOut::begin(uint32_t sampleRate, uint8_t channels) {
 }
 
 void AudioOut::end() {
-    if (!_running) return;
+    if (!_running) {
+        if (_ring) { vRingbufferDelete(_ring); _ring = nullptr; }
+        return;
+    }
     _running = false;
 
-    for (int i = 0; i < 60 && !_taskDone; i++) vTaskDelay(pdMS_TO_TICKS(5));
+    for (int i = 0; i < 100 && !_taskDone; i++) vTaskDelay(pdMS_TO_TICKS(5));
 
     _task = nullptr;
     if (_taskDone && _ring) {

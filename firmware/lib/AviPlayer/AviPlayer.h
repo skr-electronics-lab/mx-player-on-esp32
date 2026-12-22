@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 #include <Arduino.h>
 #include <FS.h>
 #include <TFT_eSPI.h>
@@ -75,6 +75,12 @@ public:
     void  setZoom(float z) { _zoom = z; }
     float zoom() const { return _zoom; }
 
+    // On-screen-display hole: frame pushes skip this rectangle, so a small
+    // readout (volume pill, toast) drawn there stays visible over moving
+    // video without flicker. w/h of 0 disables it.
+    void setOsdHole(int x, int y, int w, int h);
+    void clearOsdHole() { _holeW = 0; _holeH = 0; }
+
 private:
     struct Info {
         uint16_t width = 0, height = 0;
@@ -121,9 +127,15 @@ private:
     uint16_t *_fb2 = nullptr;        // scaled frame for zoom, PSRAM
     uint8_t  *_jpegBuf = nullptr;    // staged frame, PSRAM
     size_t    _stagedLen = 0;
+    uint32_t  _audioRem = 0;         // unread PCM bytes left in current 01wb chunk
+    bool      _audioPad = false;     // trailing pad byte after _audioRem hits 0
+    bool      _audioWait = false;    // ring was full; stop spinning tick()
     float     _zoom = 1.0f;
 
     void pushFrame();
+    void pushRows(const uint16_t *rows, int y0, int n);   // full-width rows, honours the OSD hole
+
+    int16_t _holeX = 0, _holeY = 0, _holeW = 0, _holeH = 0;
 
     uint32_t _nextFrameUs = 0;
     uint32_t _fpsCount = 0;

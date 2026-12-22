@@ -73,7 +73,19 @@
             <button type="button" data-value="1" class="is-on">Auto crop</button>
             <button type="button" data-value="0">Fit</button>
           </div>
-          <span class="ghelp" id="cropHint">Fills the entire screen with no black bars.</span>
+          <span class="ghelp" id="cropHint">Fills the screen. Drag the preview to reframe, scroll to zoom.</span>
+          <button type="button" class="sync-hint" id="btnReframeReset" hidden>
+            <span>Reset framing</span>
+          </button>
+        </div>
+
+        <div class="group">
+          <span class="glabel">Black bars</span>
+          <div class="seg" data-field="bars" role="radiogroup" aria-label="Black bars in the source">
+            <button type="button" data-value="1" class="is-on">Remove</button>
+            <button type="button" data-value="0">Keep</button>
+          </div>
+          <span class="ghelp" id="barsHint">Letterbox bars in the source are found and cut off.</span>
         </div>
 
         <div class="group">
@@ -271,8 +283,12 @@
               <b id="fwVerS3">—</b>
             </div>
             <div class="fw-row" data-board="mini">
-              <span>1.8" ESP32 Mini</span>
+              <span>1.8" ESP32 Mini · Encoder</span>
               <b id="fwVerMini">—</b>
+            </div>
+            <div class="fw-row" data-board="mini-buttons">
+              <span>1.8" ESP32 Mini · Buttons</span>
+              <b id="fwVerMiniBtn">—</b>
             </div>
           </div>
 
@@ -297,7 +313,6 @@
               Flash firmware
             </button>
           </div>
-          <p class="hint-line" id="autoHint">Auto-selects firmware, screen size and wiring diagram from the connected board.</p>
         </div>
 
         <!-- microSD Card -->
@@ -349,13 +364,11 @@
           </div>
 
           <div class="mini-variant-row" id="miniVariantRow" hidden>
-            <div class="seg seg-full" id="miniWiringVariants" role="tablist" aria-label="1.8 inch SD card option">
-              <button type="button" data-variant="onboard" class="is-on" role="tab" aria-selected="true">Onboard SD</button>
-              <button type="button" data-variant="external" role="tab" aria-selected="false">External SD</button>
+            <div class="seg seg-full" id="miniWiringVariants" role="tablist" aria-label="1.8 inch controls">
+              <button type="button" data-variant="encoder" class="is-on" role="tab" aria-selected="true">Encoder</button>
+              <button type="button" data-variant="buttons" role="tab" aria-selected="false">Buttons</button>
             </div>
           </div>
-
-          <div class="pin-summary" id="pinSummary"></div>
 
           <!-- S3 Diagram -->
           <button type="button" class="wiring-thumb" id="btnWiringS3" title="Open 2.8 inch ESP32-S3 wiring diagram">
@@ -366,11 +379,10 @@
 
           <!-- Mini Diagrams (Onboard SD / External SD) -->
           <button type="button" class="wiring-thumb" id="btnWiringMini" hidden title="Open 1.8 inch ESP32 Mini wiring diagram">
-            <img id="miniWiringImg" src="assets/mx-player-mini-wiring.webp" width="2000" height="1250" loading="lazy" decoding="async"
-                 alt="Wiring diagram: ESP32-WROOM-32 wired to a 1.8-inch ST7735 TFT with onboard microSD, MAX98357A amplifier and EC11 rotary encoder">
+            <img id="miniWiringImg" src="assets/mx-player-mini-wiring-encoder.webp" width="2000" height="1250" loading="lazy" decoding="async"
+                 alt="Wiring diagram: ESP32-WROOM-32 with a 1.8-inch ST7735 TFT, microSD module, MAX98357A amplifier and EC11 rotary encoder">
             <span class="wiring-overlay">Expand diagram</span>
           </button>
-          <p class="hint-line" id="miniDiagramHint" hidden>Uses the display's onboard J4 microSD pads.</p>
         </div>
       </div>
     </aside>
