@@ -2413,17 +2413,29 @@ async function uploadOne(job) {
   let wake = null;               // resolves the sender as soon as an ack lands
   const poke = () => { if (wake) { const w = wake; wake = null; w(); } };
 
+  let sent = 0;
+  // At 2 Mbaud a reply line is now and then garbled ("P 290816P 294912").
+  // Take every "P <n>" found anywhere in a line, but only values that can be
+  // real: never more than was sent, and on a block boundary or the end.
   const off = link.onLine((l) => {
     if (l.startsWith('READY')) {
       const p = l.split(' ');
       if (Number(p[2]) >= 4096) win = Number(p[2]);
       ready = true;
-    } else if (l.startsWith('P ')) {
-      acked = Math.max(acked, Number(l.slice(2)) || 0);
-      lastAckAt = Date.now();
-      upProgress(Math.min(1, acked / size));
-    } else if (l.startsWith('OK put')) finished = true;
-    else if (l.startsWith('ERR')) { error = l; finished = true; }
+    } else if (l.includes('OK put') || /^LAST OK/.test(l)) {
+      finished = true;
+    } else if (/^ERR /.test(l) || /^LAST ERR/.test(l)) {
+      error = l.replace(/^LAST /, ''); finished = true;
+    } else {
+      for (const m of l.matchAll(/P (\d+)/g)) {
+        const n = Number(m[1]);
+        if (n > acked && n <= sent && (n % 512 === 0 || n === size)) {
+          acked = n;
+          lastAckAt = Date.now();
+          upProgress(Math.min(1, acked / size));
+        }
+      }
+    }
     poke();
   });
 
@@ -2437,7 +2449,6 @@ async function uploadOne(job) {
     // Never more than `win` bytes un-acknowledged: the board acks each
     // block once it is on the card, so its UART buffer cannot overflow.
     const CHUNK = Math.min(4096, Math.floor(win / 3));
-    let sent = 0;
     while (sent < size) {
       const len = Math.min(CHUNK, size - sent);
       while (!error && sent + len - acked > win) {
@@ -2449,8 +2460,16 @@ async function uploadOne(job) {
       sent += len;
     }
 
+    // Wait for "OK put". If the last ack is in but that line got lost, ask.
     const t1 = Date.now();
-    while (!finished && Date.now() - t1 < 90000) await sleepMs(30);
+    let asked = 0;
+    while (!finished && Date.now() - t1 < 90000) {
+      await sleepMs(30);
+      if (acked >= size && Date.now() - lastAckAt > 1500 * (asked + 1) && asked < 5) {
+        asked++;
+        await link.writeText('\nlast\n');
+      }
+    }
     if (error) throw new Error(upErrText(error));
     if (!finished) throw new Error('no acknowledgement from the device');
     upProgress(1);
@@ -2479,7 +2498,23 @@ async function uploadToCard() {
     await startFastLink();
     for (let i = 0; i < done.length; i++) {
       setStatus('Uploading ' + (i + 1) + ' of ' + done.length + ' · ' + done[i].outName, 'busy');
-      await uploadOne(done[i]);
+      try {
+        await uploadOne(done[i]);
+      } catch (err) {
+        if (link.baud === BASE_BAUD) throw err;
+        // Lost bytes on the fast link: finish at the safe speed and keep it.
+        devLog('fast link failed (' + ((err && err.message) || err) + '); retrying at 921600', 'err');
+        try { localStorage.setItem(fastKey(), 'no'); } catch (e) {}
+        await sleepMs(8500);                       // board gives up on the broken transfer
+        await endFastLink();
+        if (link.baud !== BASE_BAUD) {             // board already back at 921600 or lost
+          try { await link.reopen(BASE_BAUD); } catch (e) {}
+          await sleepMs(300);
+        }
+        await link.collect('\nping', /^PONG/, 1500);
+        upProgress(0);
+        await uploadOne(done[i]);
+      }
     }
     await endFastLink();
     await refreshCard();

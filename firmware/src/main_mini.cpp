@@ -2415,7 +2415,6 @@ static void handleCommand(const String &cmd) {
 }
 
 static void pollSerial() {
-    if (Serial.available()) uplink.noteRx();
     while (Serial.available()) {
         char c = (char)Serial.read();
         if (c == '\n' || c == '\r') {
@@ -2458,6 +2457,9 @@ static void initLvgl() {
 void setup() {
     Serial.setRxBufferSize(16384);
     Serial.begin(921600);
+    // Empty the 128-byte UART FIFO after 16 bytes instead of ~120: at 2 Mbaud
+    // the default leaves ~40 us of slack and bytes were lost mid-upload.
+    Serial.setRxFIFOFull(16);
     delay(150);
     Serial.printf("\n=== %s %s (mini 1.8 ST7735, %s) ===\n", APP_NAME, APP_VERSION, g_encoder ? "encoder" : "buttons");
 

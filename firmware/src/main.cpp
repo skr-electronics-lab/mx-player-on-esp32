@@ -2770,6 +2770,9 @@ static void initLvgl() {
 void setup() {
     Serial.setRxBufferSize(32768);  // upload bursts arrive faster than LVGL frames
     Serial.begin(921600);           // file upload over USB: 115200 was far too slow
+    // Empty the 128-byte UART FIFO after 16 bytes instead of ~120: at 2 Mbaud
+    // the default leaves ~40 us of slack and bytes were lost mid-upload.
+    Serial.setRxFIFOFull(16);
     delay(300);
     Serial.printf("\n=== %s %s ===\n", APP_NAME, APP_VERSION);
 
@@ -3252,7 +3255,6 @@ static void handleCommand(const String &cmd) {
 
 static void pollSerial() {
     static String cmd;
-    if (Serial.available()) uplink.noteRx();
     while (Serial.available()) {
         char c = (char)Serial.read();
         if (c == '\n' || c == '\r') {

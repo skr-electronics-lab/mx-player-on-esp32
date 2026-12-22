@@ -44,6 +44,7 @@ void Uplink::fail(const char *err, const char *msg) {
     _left = 0;
     _name = "";
     releaseBlock();
+    _result = String("ERR ") + err;
     Serial.printf("ERR %s\n", err);
     if (_onDone) _onDone(false, msg, name, total);
 }
@@ -81,6 +82,8 @@ bool Uplink::start(uint32_t size, uint32_t crc, String name, uint64_t freeBytes)
     _lastRx = millis();
     _startMs = _lastRx;
     _lastUiMs = 0;
+    _lastAckMs = _lastRx;
+    _result = "busy";
     if (_onOpen) _onOpen(name, size);
     Serial.printf("READY %u %u\n", (unsigned)size, (unsigned)_window);
     return true;
@@ -92,6 +95,7 @@ bool Uplink::flushBlock() {
     if (w != _blkFill) return false;
     _written += _blkFill;
     _blkFill = 0;
+    _lastAckMs = millis();
     Serial.printf("P %u\n", (unsigned)_written);
     return true;
 }
@@ -100,6 +104,16 @@ void Uplink::service() {
     if (!_left) return;
 
     if (millis() - _lastRx > 8000) { fail("timeout", "Timed out"); return; }
+
+    // Nothing arriving: the host may be waiting on an ack it never got
+    // (a garbled line at 2 Mbaud). Say again how far the card is.
+    {
+        uint32_t now = millis();
+        if (now - _lastRx > 400 && now - _lastAckMs > 400) {
+            _lastAckMs = now;
+            Serial.printf("\nP %u\n", (unsigned)_written);
+        }
+    }
 
     // Drain the RX buffer straight into the block; write whenever it fills.
     for (int pass = 0; pass < 64 && _left; pass++) {
@@ -138,12 +152,14 @@ void Uplink::service() {
         _name = "";
         if (_crc != _want) {
             SD.remove(("/" + name).c_str());
+            _result = "ERR crc";
             Serial.println("ERR crc");
             if (_onDone) _onDone(false, "Bad checksum", name, _total);
             return;
         }
         uint32_t el = millis() - _startMs;
-        Serial.printf("OK put %u %s\n", (unsigned)_total, name.c_str());
+        _result = "OK put " + String((unsigned)_total) + " " + name;
+        Serial.printf("\nOK put %u %s\n", (unsigned)_total, name.c_str());
         Serial.printf("upload: %u bytes in %u ms (%u KB/s)\n", (unsigned)_total, (unsigned)el,
                       (unsigned)(el ? (uint64_t)_total * 1000 / el / 1024 : 0));
         if (_onDone) _onDone(true, nullptr, name, _total);
@@ -162,7 +178,15 @@ void Uplink::setBaud(uint32_t b) {
 }
 
 bool Uplink::handleCommand(const String &cmd) {
-    _lastRxMs = millis();
+    // Only a clean text line counts as activity. Bytes sent at the wrong
+    // baud arrive as garbage and must not keep a fast link alive, or a page
+    // reconnecting at 921600 could never reach the board again.
+    bool clean = cmd.length() > 0;
+    for (size_t i = 0; i < cmd.length() && clean; i++) {
+        char c = cmd[i];
+        if (c < 0x20 || c > 0x7e) clean = false;
+    }
+    if (clean) _lastRxMs = millis();
     if (cmd.startsWith("baud ")) {
         uint32_t b = (uint32_t)cmd.substring(5).toInt();
         if (b < 115200 || b > 3000000) { Serial.println("ERR baud"); return true; }
@@ -171,6 +195,10 @@ bool Uplink::handleCommand(const String &cmd) {
         // A new rate must be confirmed with "ping" within 3 s, otherwise the
         // host could not open it (bridge chip limit) and we fall back.
         _baudConfirmBy = (b == DEFAULT_BAUD) ? 0 : millis() + 3000;
+        return true;
+    }
+    if (cmd == "last" || cmd.endsWith("last")) {
+        Serial.printf("\nLAST %s\n", _result.c_str());
         return true;
     }
     if (cmd == "ping" || cmd.endsWith("ping")) {

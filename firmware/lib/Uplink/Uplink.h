@@ -11,6 +11,10 @@
 //                                ->  OK put <size> <name> | ERR <why>
 //    baud <rate>                 ->  OK baud <rate>, then switch
 //    ping                        ->  PONG (confirms a new baud rate)
+//    last                        ->  LAST <result of the last put>
+//
+//  While data is missing, the last "P" is repeated every 400 ms, so an
+//  ack line garbled on a fast link cannot leave both sides waiting.
 //
 //  Bytes are collected into one sector-aligned block and written to the
 //  card in a single call, so FatFs issues multi-sector writes instead of
@@ -51,7 +55,8 @@ private:
     uint8_t *_blk = nullptr;
     size_t   _blkSize = 4096, _blkFill = 0, _window = 12288;
     uint32_t _left = 0, _total = 0, _written = 0, _crc = 0, _want = 0;
-    uint32_t _lastRx = 0, _startMs = 0, _lastUiMs = 0;
+    uint32_t _lastRx = 0, _startMs = 0, _lastUiMs = 0, _lastAckMs = 0;
+    String   _result = "none";
 
     OpenFn     _onOpen = nullptr;
     ProgressFn _onProgress = nullptr;
