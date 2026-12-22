@@ -39,7 +39,7 @@ const kbFor = (q) => {
   const base = { 4: 11, 6: 7, 8: 5 }[q] || 7;
   return state.w <= 160 ? Math.max(2, Math.round(base * 0.55)) : base;
 };
-const frameBudgetKb = () => (state.w <= 160 ? 32 : 96);
+const frameBudgetKb = () => (state.w <= 160 ? 28 : 96);   // JPEG_BUF_SIZE per board
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
 const fmtBytes = (b) => {
