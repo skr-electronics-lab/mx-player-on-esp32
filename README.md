@@ -306,6 +306,7 @@ Use `127.0.0.1`, not `localhost`; the browser stores the serial permission for t
 
 - **Connect board** opens one serial port at 921600 and keeps it open for listing, playback, deletion and uploads. The page reads the chip and firmware and selects the matching build (2.8", 1.8" encoder or 1.8" buttons).
 - **Flash firmware** closes the card connection, writes the four images for the selected build, resets the board and reconnects.
+- **Erase before flashing** (off by default) wipes the whole flash chip first. Use it for a clean start or when old settings cause trouble: saved settings go back to defaults. Videos on the SD card are not touched.
 - **Uploads** run at 2 Mbaud when the USB bridge supports it, and at 921600 otherwise. Every file is verified with CRC32 on the board, and the board's screen shows the filename, progress, speed and result.
 - Firmware **1.3.0** is recommended. Older firmware still accepts uploads at 921600.
 

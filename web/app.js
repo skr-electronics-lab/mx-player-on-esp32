@@ -2543,7 +2543,10 @@ $('devList').addEventListener('click', (e) => {
 
 
 async function flashBoard() {
+  const erase = $('chkErase').checked;
+  let erased = false;
   $('btnFlash').disabled = true;
+  $('chkErase').disabled = true;
   $('flashBar').hidden = false;
   $('flashFill').style.width = '0%';
   $('flashPct').textContent = '0%';
@@ -2561,6 +2564,18 @@ async function flashBoard() {
     const files = await loadFirmware(key);
     devLog('board: ' + chip + ' → flashing ' + BOARDS[key].label + ' firmware', 'ok');
     devLog('firmware: ' + files.map((f) => f.fileName + ' ' + fmtBytes(f.size)).join(', '), 'dim');
+
+    // Images are already loaded here, so a failed download never leaves the
+    // board erased.
+    if (erase) {
+      devLog('erasing the whole flash, this can take up to a minute…');
+      setStatus('Erasing flash… keep the board connected', 'busy');
+      $('flashPct').textContent = '…';
+      erased = true;               // from here on the old firmware may be gone
+      await board.loader.eraseFlash();
+      devLog('flash erased', 'ok');
+      $('flashPct').textContent = '0%';
+    }
 
     const verify = true;
     devLog('writing ' + files.length + ' images…');
@@ -2587,6 +2602,7 @@ async function flashBoard() {
     $('flashPct').textContent = '100%';
     devLog('write complete, resetting the board', 'ok');
     setStatus('Firmware flashed, board restarting');
+    $('chkErase').checked = false;   // one-time choice
     try { await board.loader.hardReset(); } catch (e) {}
   } catch (err) {
     if (err && err.name === 'NotFoundError') {
@@ -2595,12 +2611,17 @@ async function flashBoard() {
     } else {
       devLog('failed: ' + (err.message || err), 'err');
       setStatus('Flash failed: ' + ((err && err.message) || err), 'err');
+      if (erased) {
+        devLog('the board was erased and has no complete firmware. Click Flash firmware again; hold BOOT if it does not sync', 'err');
+        setStatus('Flash failed after erasing. Click Flash firmware again', 'err');
+      }
       // leave the board running the old app instead of stuck in the loader
       if (board) { try { await board.loader.hardReset(); } catch (e) {} }
     }
   } finally {
     if (board) await closeBoard(board);
     $('flashBar').hidden = true;
+    $('chkErase').disabled = false;
     envCheck();
     // The board resets after flashing and takes a moment to boot the app.
     // Retry a few times so the Card panel switches to the board by itself.

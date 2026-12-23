@@ -120,6 +120,10 @@ converter reconnects and refreshes the card list afterwards.
 
 MD5 verification of every written image is always enabled.
 
+Tick **Erase before flashing** to wipe the whole flash chip first. This resets
+saved settings; videos on the SD card stay. It is off by default and unticks
+itself after a successful flash.
+
 ---
 
 ## Firmware images

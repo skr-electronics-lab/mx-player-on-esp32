@@ -707,6 +707,12 @@ body:not(.has-sel) .clipbar { display: none; }
 .env.err::before { background: var(--bad); }
 
 .dev-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.erase-opt { display: flex; align-items: flex-start; gap: 8px; margin-block-start: 10px; cursor: pointer; }
+.erase-opt input { inline-size: 15px; block-size: 15px; margin: 1px 0 0; flex: none; accent-color: var(--accent); cursor: inherit; }
+.erase-opt input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.erase-opt b { display: block; font-size: 12px; font-weight: 500; line-height: 1.4; color: var(--muted); }
+.erase-opt small { display: block; font-size: 11px; line-height: 1.4; color: var(--dim); }
+.erase-opt:has(input:disabled) { opacity: 0.55; cursor: default; }
 .flashbar { display: flex; align-items: center; gap: 8px; }
 .flashbar .meter { flex: 1; }
 .flashbar span { font: 500 11px/1 ui-monospace, Consolas, monospace; color: var(--muted); inline-size: 30px; text-align: right; }
