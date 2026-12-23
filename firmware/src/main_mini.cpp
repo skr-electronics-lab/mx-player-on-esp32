@@ -107,7 +107,7 @@ static bool     volDirty      = false;  // volume changed, NVS write pending
 static uint32_t lastActivity  = 0;
 static bool     screenAsleep  = false;
 static bool     pendingCardRecover = false;
-static bool     flip180       = true;   // screen turned 180 degrees (default: on)
+static bool     flip180       = false;  // screen turned 180 degrees (default: off)
 
 // Landscape either way round: 1 = normal, 3 = turned 180 degrees.
 static inline uint8_t screenRotation() { return flip180 ? 3 : 1; }
@@ -126,7 +126,7 @@ static void loadSettings() {
     sortMode       = prefs.getUChar("sort", 0);
     zoomIdx        = prefs.getUChar("zoom", 0);
     showHints      = prefs.getBool("hints", true);
-    flip180        = prefs.getBool("flip", true);
+    flip180        = prefs.getBool("flip", false);
     sdCapHz        = prefs.getUInt("sdhz", SD_SPI_HZ);
     prefs.end();
     if (sdCapHz > SD_SPI_HZ || sdCapHz < SD_SPI_HZ_MIN) sdCapHz = SD_SPI_HZ;
@@ -1328,8 +1328,8 @@ static void applyDefaults() {
     loopMode = false; shuffleOn = false; boostOn = false;
     resumePromptOn = true; hideSec = 10; sleepMin = 2; sleepOn = true;
     zoomIdx = 0; sortMode = 0; showHints = true;
-    bool rotChanged = !flip180;
-    flip180 = true;
+    bool rotChanged = flip180;
+    flip180 = false;
     saveU8("bright", brightness); saveU8("vol", volume);
     saveBool("loop", loopMode);   saveBool("shuf", shuffleOn);
     saveBool("boost", boostOn);   saveBool("rprompt", resumePromptOn);

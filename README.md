@@ -110,7 +110,7 @@ Both builds share the same card format, settings layout, upload protocol and web
 
 - **Two control styles** from one code base: EC11 rotary encoder, or Up / Down / OK push buttons with hold-to-repeat.
 - **Side control column** in the player: back, previous, play/pause, seek, next and zoom, with the elapsed and remaining time.
-- **Rotate 180:** flips the picture for the way your board is mounted. On by default; change it in Settings -> Pic.
+- **Rotate 180:** flips the picture for the way your board is mounted. Off by default; change it in Settings -> Pic.
 - **Full-width menus** and on-screen hints in the footer for the current control style.
 
 ### Web converter
